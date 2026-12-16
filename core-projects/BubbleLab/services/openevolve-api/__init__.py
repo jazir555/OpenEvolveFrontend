@@ -1,1 +1,1 @@
-OpenEvolve API service
+"""OpenEvolve API service."""
