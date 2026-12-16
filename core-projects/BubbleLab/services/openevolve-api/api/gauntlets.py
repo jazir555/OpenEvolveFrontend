@@ -5,16 +5,17 @@ Gauntlet management for solution validation.
 Follows CLAUDE.md principles: structured logging, CRUD operations.
 """
 
+import asyncio
 import os
 import structlog
 import threading
 from typing import List, Optional
 from datetime import datetime, timezone
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect, status
 
 from ..models import GauntletCreate, GauntletUpdate, GauntletResponse, GauntletListResponse, GauntletRound
 from ..database import (
-    save_gauntlet, get_gauntlet, get_all_gauntlets, 
+    save_gauntlet, get_gauntlet, get_all_gauntlets,
     delete_gauntlet as db_delete_gauntlet
 )
 
@@ -461,6 +462,137 @@ async def update_gauntlet(gauntlet_id: str, gauntlet_data: GauntletUpdate) -> Ga
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail="Failed to update gauntlet"
         )
+
+
+def _probe_import(module_name: str, timeout_seconds: float = 5.0) -> dict:
+    """Best-effort import probe in a worker thread (never blocks the loop).
+
+    Returns {"available": bool, "detail": str}. Some engine modules perform
+    slow/blocking work at import; the timeout keeps the endpoint honest
+    ("unknown (import timed out)") instead of hanging.
+    """
+    outcome: dict = {}
+
+    def _worker() -> None:
+        try:
+            import importlib
+
+            importlib.import_module(module_name)
+            outcome["available"] = True
+        except Exception as exc:  # pragma: no cover - env dependent
+            outcome["available"] = False
+            outcome["detail"] = str(exc)[:300]
+
+    worker = threading.Thread(target=_worker, daemon=True)
+    worker.start()
+    worker.join(timeout_seconds)
+    if worker.is_alive():
+        return {"available": False, "detail": "unknown (import timed out)"}
+    if "available" not in outcome:
+        return {"available": False, "detail": "unknown (probe failed)"}
+    return outcome
+
+
+@router.get("/engine/status")
+async def gauntlet_engine_status() -> dict:
+    """Report native gauntlet-engine availability (honest, never simulated)."""
+    native = _probe_import("gauntlet_manager")
+    return {
+        "success": True,
+        "native_gauntlet_manager": native,
+        "bridge_available": bool(OPENEVOLVE_BRIDGE_AVAILABLE),
+        "tracked_executions": len(_gauntlet_openevolve_results),
+    }
+
+
+@router.get("/mcts-pruning/status")
+async def mcts_pruning_status() -> dict:
+    """Report MCTS-pruning backend availability (honest, never simulated).
+
+    The MCTS policy/tree modules live in ``engines/other`` with heavy
+    optional dependencies; this surface only reports what is importable so
+    callers get a truthful capability answer instead of fabricated scores.
+    """
+    modules = {}
+    for name in (
+        "mcts_evolved_policies",
+        "mcts_evolutionary_nodes",
+        "mcts_coevolution",
+    ):
+        modules[name] = _probe_import(name)
+    available = [name for name, probe in modules.items() if probe.get("available")]
+    return {
+        "success": True,
+        "available": bool(available),
+        "backends": available,
+        "modules": modules,
+        "note": None
+        if available
+        else "No MCTS pruning backend importable; pruning endpoints return 501.",
+    }
+
+
+@router.websocket("/ws/{gauntlet_id}")
+async def gauntlet_updates(websocket: WebSocket, gauntlet_id: str) -> None:
+    """Stream real-time gauntlet updates.
+
+    Reads live state from the gauntlet registry (in-memory cache, DB row,
+    and any real openevolve engine result stashed by the background bridge).
+    Unknown gauntlet -> close 4404. Otherwise pushes a snapshot immediately
+    and then polls for changes until the client disconnects. Honest status
+    only: no fabricated rounds or scores.
+    """
+    await websocket.accept()
+    try:
+        gauntlet_data = _gauntlets_cache.get(gauntlet_id)
+        if gauntlet_data is None:
+            try:
+                gauntlet_data = get_gauntlet(gauntlet_id)
+            except Exception:  # pragma: no cover - defensive
+                gauntlet_data = None
+        if gauntlet_data is None:
+            await websocket.send_json(
+                {"type": "error", "error": f"Gauntlet '{gauntlet_id}' not found"}
+            )
+            await websocket.close(code=4404)
+            return
+
+        last_fingerprint = ""
+        for _ in range(600):  # ~5 min max at 0.5s cadence
+            try:
+                cached = _gauntlets_cache.get(gauntlet_id)
+                record = (
+                    cached.model_dump(mode="json") if cached is not None else gauntlet_data
+                )
+                engine_result = _gauntlet_openevolve_results.get(gauntlet_id)
+                snapshot = {
+                    "type": "gauntlet_update",
+                    "gauntlet_id": gauntlet_id,
+                    "status": "ready",
+                    "rounds": record.get("rounds", []) if isinstance(record, dict) else [],
+                    "updated_at": record.get("updated_at")
+                    if isinstance(record, dict)
+                    else None,
+                    "engine_result_available": engine_result is not None,
+                }
+                import json as _json
+
+                fingerprint = _json.dumps(snapshot, default=str, sort_keys=True)
+                if fingerprint != last_fingerprint:
+                    await websocket.send_json(snapshot)
+                    last_fingerprint = fingerprint
+                await asyncio.sleep(0.5)
+            except WebSocketDisconnect:
+                break
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                break
+    finally:
+        try:
+            await websocket.close()
+        except Exception:  # pragma: no cover - defensive
+            pass
 
 
 @router.delete("/{gauntlet_id}", status_code=status.HTTP_200_OK)

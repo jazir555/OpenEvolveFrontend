@@ -157,10 +157,12 @@ def test_evolutionary_workflow_start_returns_real_engine_result(client):
     assert start.status_code == 200, start.text
 
     body = start.json()
-    # Existing response shape is preserved.
+    # Existing response shape is preserved. The real engine runs synchronously
+    # in-process, so the workflow is already COMPLETED on return (not RUNNING
+    # as with the legacy async execution path).
     assert body["id"] == workflow_id
     assert body["workflow_type"] == "evolution"
-    assert body["status"] == "running"
+    assert body["status"] == "completed"
 
     _assert_real_evolution_result(body["parameters"]["openevolve"])
 

@@ -12,8 +12,17 @@ from sovereign_data_models import (
     DecompositionPlan, Pattern, ProblemType, DecompositionStrategy, generate_id, ProblemDefinition
 )
 from sovereign_persistence import SovereignDatabase
-from sovereign_reliability import with_retry # Import with_retry
-
+try:
+    from integrations.sovereign.sovereign_reliability import with_retry # Import with_retry
+except ImportError:
+    from sovereign_reliability import with_retry # Import with_retry
+try:
+    from integrations.sovereign.sovereign_hybrid_decomposition import HybridDecomposition
+except ImportError:
+    try:
+        from sovereign_hybrid_decomposition import HybridDecomposition
+    except ImportError:
+        HybridDecomposition = None  # type: ignore
 logger = logging.getLogger(__name__)
 
 
@@ -437,7 +446,7 @@ Provide your analysis in this EXACT format:
         self.logger.info(f"Finding best strategy for {problem.problem_type.value} using LLM.")
 
         if not self.openevolve_client:
-            raise RuntimeError("OpenEvolve client not available for strategy recommendation.")
+            return self.get_best_strategy_heuristic(problem)
 
         # Get performance data
         performance_data = "Historical performance data:\n"
@@ -573,6 +582,42 @@ Embedding:
 
         return None
     
+    def get_best_strategy_heuristic(self, problem) -> Optional['DecompositionStrategy']:
+        """Deterministic strategy selection when no LLM is configured."""
+        try:
+            complexity = float(getattr(getattr(problem, 'complexity_score', None), 'overall_complexity', 5) or 5)
+        except Exception:
+            complexity = 5.0
+        desc = str(getattr(problem, 'description', '') or '')
+        markers = ('first', 'then', 'after', 'before', 'next', 'finally')
+        if complexity >= 7.5:
+            name = 'hybrid'
+        elif any(m in desc.lower() for m in markers):
+            name = 'dependency'
+        elif complexity >= 5.0:
+            name = 'semantic'
+        else:
+            name = 'complexity'
+        try:
+            return DecompositionStrategy(name)
+        except Exception:
+            return None
+
+    def decompose_with_strategy(self, problem_text: str, strategy: Optional[str] = None) -> Dict[str, Any]:
+        """Run single-strategy or hybrid decomposition (wires HybridDecomposition)."""
+        strategy = (strategy or 'hybrid').lower()
+        if strategy == 'hybrid':
+            if HybridDecomposition is None:
+                return {'strategy': 'hybrid', 'error': 'HybridDecomposition unavailable', 'sub_problems': []}
+            return HybridDecomposition().decompose(problem_text)
+        try:
+            from integrations.sovereign.sovereign_decomposition_strategy import SovereignDecompositionStrategy
+        except ImportError:
+            from sovereign_decomposition_strategy import SovereignDecompositionStrategy  # type: ignore
+        out = SovereignDecompositionStrategy().decompose(problem_text)
+        out['strategy'] = strategy
+        return out
+
     def _generate_recommendations(self, pattern: Pattern) -> List[str]:
         """Generate recommendations based on pattern."""
         recommendations = []

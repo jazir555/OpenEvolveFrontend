@@ -11,16 +11,36 @@ core_projects_path = Path(__file__).parent.parent.parent.parent.parent / "core-p
 if str(core_projects_path) not in sys.path:
     sys.path.insert(0, str(core_projects_path))
 
-# Import and re-export all insurance vertical components from core-projects
+# Import and re-export all insurance vertical components from core-projects.
+# Single canonical models identity: the core models file must not exist under
+# two module names. Pre-seed the relative-import target so the core
+# __init__.py's `from .models import ...` reuses the already-loaded canonical
+# module when frontend models.py loaded first (and vice versa below).
+_CANONICAL_MODELS_NAME = "openevolve_core_insurance_models"
+_PKG_MODELS_NAME = "openevolve_core_finance_insurance.models"
 try:
     # Import the core-projects insurance module directly by file path to avoid circular import
     insurance_module_path = core_projects_path / "openevolve" / "finance" / "verticals" / "insurance" / "__init__.py"
 
     spec = importlib.util.spec_from_file_location("openevolve_core_finance_insurance", insurance_module_path)
     if spec and spec.loader:
+        # Order-independent sharing: if models.py already loaded the core
+        # models file, make the package-relative name point at it so the
+        # core __init__ reuses it instead of exec'ing a duplicate.
+        _pre = sys.modules.get(_CANONICAL_MODELS_NAME)
+        if _pre is not None:
+            sys.modules[_PKG_MODELS_NAME] = _pre
         insurance_module = importlib.util.module_from_spec(spec)
         sys.modules['openevolve_core_finance_insurance'] = insurance_module
         spec.loader.exec_module(insurance_module)
+        # After exec, pin both models names to the single shared object
+        # (whichever load won) so isinstance is path-order-independent.
+        _pkg_models = sys.modules.get(_PKG_MODELS_NAME)
+        _canon_models = sys.modules.get(_CANONICAL_MODELS_NAME)
+        _shared_models = _pkg_models if _pkg_models is not None else _canon_models
+        if _shared_models is not None:
+            sys.modules[_PKG_MODELS_NAME] = _shared_models
+            sys.modules[_CANONICAL_MODELS_NAME] = _shared_models
 
         # Extract all the classes and functions we need
         RBCCalculator = insurance_module.RBCCalculator

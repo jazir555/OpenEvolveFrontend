@@ -20,3 +20,21 @@ try:
     from openevolve.domain import *  # noqa: F401,F403
 except Exception:
     pass
+
+# Ensure the documented base API is available even when the star import
+# above is filtered by ``openevolve.domain.__all__`` (which omits the base
+# class). Package import is used; no ``sys.path`` mutation.
+try:
+    from openevolve.domain import (  # noqa: F401
+        DomainOptimizer,
+        FinanceOptimizer,
+        TradingOptimizer,
+        ScienceOptimizer,
+        EngineeringOptimizer,
+        PharmaOptimizer,
+        WebDesignOptimizer,
+        detect_domain,
+        get_optimizer,
+    )
+except Exception:
+    pass

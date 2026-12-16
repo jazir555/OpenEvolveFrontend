@@ -157,6 +157,128 @@ _start_time = datetime.now()
 # Active pipeline tracking
 _active_pipelines: Dict[str, Dict[str, Any]] = {}
 
+# --- API-key auth + rate limiting + retry/circuit-breaker ------------------
+import hashlib
+import secrets as _secrets
+import threading as _threading
+import time as _time
+
+_API_KEYS: Dict[str, str] = {}  # sha256(key) -> label
+_API_KEYS_LOCK = _threading.Lock()
+_AUTH_ENABLED = bool(os.environ.get("DATAPIZZA_API_KEY", ""))
+
+
+def register_api_key(label: str = "default") -> str:
+    raw = _secrets.token_urlsafe(32)
+    with _API_KEYS_LOCK:
+        _API_KEYS[hashlib.sha256(raw.encode()).hexdigest()] = label
+    return raw
+
+
+def _seed_env_key() -> None:
+    env_key = os.environ.get("DATAPIZZA_API_KEY", "")
+    if env_key:
+        with _API_KEYS_LOCK:
+            _API_KEYS.setdefault(hashlib.sha256(env_key.encode()).hexdigest(), "env")
+
+
+_seed_env_key()
+if _AUTH_ENABLED and not _API_KEYS:
+    raise RuntimeError("DATAPIZZA_API_KEY set but unhashable; auth misconfigured")
+
+
+class _RateLimiter:
+    def __init__(self, max_requests: int = 60, window_s: float = 60.0):
+        self.max_requests = max_requests
+        self.window_s = window_s
+        self._hits: Dict[str, list] = {}
+        self._lock = _threading.Lock()
+
+    def allowed(self, ident: str) -> bool:
+        now = _time.time()
+        with self._lock:
+            bucket = [t for t in self._hits.get(ident, []) if now - t < self.window_s]
+            if len(bucket) >= self.max_requests:
+                self._hits[ident] = bucket
+                return False
+            bucket.append(now)
+            self._hits[ident] = bucket
+            return True
+
+
+rate_limiter = _RateLimiter(
+    max_requests=int(os.environ.get("DATAPIZZA_RATE_LIMIT", "60")),
+    window_s=float(os.environ.get("DATAPIZZA_RATE_WINDOW_S", "60")),
+)
+
+
+class _CircuitBreaker:
+    def __init__(self, threshold: int = 5, timeout_s: float = 60.0):
+        self.threshold, self.timeout_s = threshold, timeout_s
+        self.failures = 0
+        self.opened_at: float | None = None
+        self._lock = _threading.Lock()
+
+    def call(self, fn, *a, **k):
+        with self._lock:
+            if self.opened_at is not None and _time.time() - self.opened_at < self.timeout_s:
+                raise HTTPException(status_code=503, detail="circuit_open: backend unavailable")
+            if self.opened_at is not None:
+                self.opened_at = None
+        try:
+            return fn(*a, **k)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            with self._lock:
+                self.failures += 1
+                if self.failures >= self.threshold:
+                    self.opened_at = _time.time()
+            raise HTTPException(status_code=502, detail=f"backend failure: {exc!s}"[:300])
+
+
+backend_breaker = _CircuitBreaker()
+
+
+def _require_api_key(request) -> None:
+    if not _API_KEYS:
+        return  # auth disabled when no keys registered
+    provided = request.headers.get("x-api-key", "") or request.query_params.get("api_key", "")
+    digest = hashlib.sha256(provided.encode()).hexdigest()
+    with _API_KEYS_LOCK:
+        if digest not in _API_KEYS:
+            raise HTTPException(status_code=401, detail="invalid or missing API key")
+
+
+from fastapi import Request as _Request
+
+
+@app.middleware("http")
+async def _auth_rate_limit_middleware(request: _Request, call_next):
+    if request.url.path in ("/health", "/docs", "/redoc", "/openapi.json", "/"):
+        return await call_next(request)
+    try:
+        _require_api_key(request)
+    except HTTPException as exc:
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    ident = request.headers.get("x-api-key", "")[:8] or (request.client.host if request.client else "?")
+    if not rate_limiter.allowed(ident):
+        return JSONResponse(status_code=429, content={"detail": "rate limit exceeded"})
+    return await call_next(request)
+
+
+def with_retry_sync(fn, *a, max_attempts: int = 3, **k):
+    last: Exception | None = None
+    for i in range(max_attempts):
+        try:
+            return backend_breaker.call(fn, *a, **k)
+        except HTTPException:
+            raise
+        except Exception as exc:
+            last = exc
+            _time.sleep(0.1 * (2 ** i))
+    raise HTTPException(status_code=502, detail=f"backend retries exhausted: {last}"[:300])
+
 
 # =============================================================================
 # Helper Functions

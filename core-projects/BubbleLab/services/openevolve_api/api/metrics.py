@@ -60,6 +60,67 @@ def get_metrics() -> Dict[str, Any]:
         }
 
 
+def _prometheus_escape(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    )
+
+
+def prometheus_text() -> str:
+    """Render the collected metrics in Prometheus text exposition format.
+
+    Dependency-free (no prometheus_client required): counters, error
+    counters and latency sums per route+method, plus process-wide totals.
+    """
+    snapshot = get_metrics()
+    lines = [
+        "# HELP openevolve_http_requests_total Total HTTP requests served.",
+        "# TYPE openevolve_http_requests_total counter",
+        f"openevolve_http_requests_total {snapshot['total_requests']}",
+        "# HELP openevolve_http_errors_total Total HTTP 5xx responses served.",
+        "# TYPE openevolve_http_errors_total counter",
+        f"openevolve_http_errors_total {snapshot['error_count']}",
+        "# HELP openevolve_http_latency_seconds_total Cumulative request latency.",
+        "# TYPE openevolve_http_latency_seconds_total counter",
+        f"openevolve_http_latency_seconds_total {snapshot['latency_total']}",
+        "# HELP openevolve_http_route_requests_total Requests per route and method.",
+        "# TYPE openevolve_http_route_requests_total counter",
+    ]
+    for key in sorted(snapshot["by_route"]):
+        route = snapshot["by_route"][key]
+        try:
+            method, _, path = key.partition(" ")
+            lines.append(
+                'openevolve_http_route_requests_total{method="%s",route="%s"} %d'
+                % (
+                    _prometheus_escape(method),
+                    _prometheus_escape(path),
+                    route.get("count", 0),
+                )
+            )
+        except Exception:  # pragma: no cover - defensive
+            continue
+    lines.append(
+        "# HELP openevolve_http_route_errors_total 5xx responses per route and method."
+    )
+    lines.append("# TYPE openevolve_http_route_errors_total counter")
+    for key in sorted(snapshot["by_route"]):
+        route = snapshot["by_route"][key]
+        try:
+            method, _, path = key.partition(" ")
+            lines.append(
+                'openevolve_http_route_errors_total{method="%s",route="%s"} %d'
+                % (
+                    _prometheus_escape(method),
+                    _prometheus_escape(path),
+                    route.get("errors", 0),
+                )
+            )
+        except Exception:  # pragma: no cover - defensive
+            continue
+    return "\n".join(lines) + "\n"
+
+
 class MetricsMiddleware:
     """Starlette ASGI middleware that records each HTTP request."""
 

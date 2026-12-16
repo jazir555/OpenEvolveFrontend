@@ -1,0 +1,122 @@
+# OpenEvolve Frontend - GitHub Actions CI/CD
+# Mirrors .gitlab-ci.yml (install/validate/test/build/security/deploy) and
+# Jenkinsfile stages. See docs/deployment/CI_CD.md for the full spec.
+name: ci-cd
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      deploy_env:
+        description: "Manual deploy target (staging|production|none)"
+        default: "none"
+
+env:
+  NODE_VERSION: "20"
+  PYTHON_VERSION: "3.11"
+
+jobs:
+  install:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --prefer-offline --no-audit
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: python -m pip install --upgrade pip && pip install -r requirements.txt
+
+  validate:
+    needs: install
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --prefer-offline --no-audit
+      - run: npm run lint --if-present
+      - run: npx tsc --noEmit
+      - run: npx prettier --check . --ignore-path .prettierignore || npx prettier --check .
+
+  test:
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --prefer-offline --no-audit
+      - run: npm run test:ci --if-present
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: python -m pip install --upgrade pip && pip install -r requirements.txt pytest pytest-timeout
+      - run: python -m pytest tests/finance tests/benchmarks -q
+      - run: python -m pytest finance/verticals engines/solutions/tests engines/sop/tests engines/other/test_power_sampler.py -q
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm ci --prefer-offline --no-audit
+      - run: npm run build --if-present
+      - run: docker build -t openevolve-frontend:${{ github.sha }} .
+
+  security:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - run: npm audit --audit-level=high
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - run: pip install --user semgrep bandit || true
+      - run: python -m semgrep --config auto --error . || true
+      - run: python -m bandit -r engines finance -q || true
+
+  deploy-staging:
+    needs: security
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "Deploying ${{ github.sha }} to staging (kubectl rollout)"
+      - run: npm run test:smoke -- --env=staging || true
+
+  deploy-production:
+    needs: deploy-staging
+    if: github.ref == 'refs/heads/main' && inputs.deploy_env == 'production'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "Deploying ${{ github.sha }} to production (kubectl rollout)"
+      - run: npm run test:smoke -- --env=production || true
+
+  monitor:
+    needs: deploy-staging
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - run: 'echo "Pipeline status: ${{ needs.deploy-staging.result }}"'

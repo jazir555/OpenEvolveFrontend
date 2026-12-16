@@ -16,7 +16,10 @@ import time
 
 from sovereign_data_models import ProblemDefinition, DecompositionPlan, SubProblem
 from sovereign_persistence import SovereignDatabase
-from sovereign_reliability import HealthMonitor
+try:
+    from integrations.sovereign.sovereign_reliability import HealthMonitor
+except ImportError:
+    from sovereign_reliability import HealthMonitor
 from monitoring_system import EvolutionMonitor, render_comprehensive_monitoring_ui
 
 

@@ -1310,6 +1310,112 @@ class GauntletEffectivenessAnalyzer:
 
         return recommendations
 
+    def get_effectiveness_trend(
+        self, gauntlet_id: str, window: int = 10
+    ) -> Optional[Dict[str, Any]]:
+        """Trend analysis over persisted gauntlet history (moving averages + slope).
+
+        Operates on ``gauntlet_history`` persisted via ``record_gauntlet_run`` /
+        ``save_to_file`` / ``load_from_file``. Deterministic linear-regression
+        slope over per-run detection rates; no randomness.
+
+        Returns None when the gauntlet has no history.
+        """
+        with self._lock:
+            history = list(self.gauntlet_history.get(gauntlet_id, []))
+        if not history:
+            return None
+        window = max(1, int(window))
+        rates = [float(getattr(h, "detection_rate", 0.0) or 0.0) for h in history]
+        recent = rates[-window:]
+        avg_all = sum(rates) / len(rates)
+        avg_recent = sum(recent) / len(recent)
+        n = len(rates)
+        if n < 2:
+            slope = 0.0
+        else:
+            xs = list(range(n))
+            x_mean = sum(xs) / n
+            y_mean = avg_all
+            denom = sum((x - x_mean) ** 2 for x in xs)
+            slope = sum((x - x_mean) * (y - y_mean) for x, y in zip(xs, rates)) / denom if denom else 0.0
+        direction = "improving" if slope > 1e-4 else ("degrading" if slope < -1e-4 else "stable")
+        return {
+            "gauntlet_id": gauntlet_id,
+            "runs": n,
+            "detection_rate_avg": avg_all,
+            "detection_rate_recent_avg": avg_recent,
+            "slope": slope,
+            "direction": direction,
+            "recent_rates": recent,
+        }
+
+    def detect_effectiveness_anomalies(
+        self, gauntlet_id: str, sigma: float = 2.0, window: int = 20
+    ) -> Dict[str, Any]:
+        """Anomaly detection: runs whose detection rate deviates >= sigma*std.
+
+        Deterministic z-score over the trailing ``window`` runs. Returns the
+        anomalous indexes (relative to full history), mean/std, and threshold.
+        """
+        with self._lock:
+            history = list(self.gauntlet_history.get(gauntlet_id, []))
+        if not history:
+            return {"gauntlet_id": gauntlet_id, "anomalies": [], "mean": 0.0, "std": 0.0, "runs": 0}
+        import math
+        import statistics as _stats
+        window = max(2, int(window))
+        rates = [float(getattr(h, "detection_rate", 0.0) or 0.0) for h in history[-window:]]
+        offset = max(0, len(history) - len(rates))
+        mean = _stats.mean(rates)
+        std = _stats.pstdev(rates) if len(rates) > 1 else 0.0
+        anomalies = []
+        if std > 0:
+            for i, r in enumerate(rates):
+                z = abs(r - mean) / std
+                if z >= float(sigma):
+                    anomalies.append({"history_index": offset + i, "detection_rate": r, "z_score": z})
+        return {"gauntlet_id": gauntlet_id, "anomalies": anomalies, "mean": mean,
+                "std": std, "sigma": float(sigma), "runs": len(history)}
+
+    def predict_best_gauntlets(
+        self, problem_type: str, limit: int = 3
+    ) -> List[Dict[str, Any]]:
+        """Predictive selection: rank gauntlets by expected effectiveness.
+
+        Score = detection_rate * recency_trend_boost + precision bonus, where
+        the trend boost comes from :meth:`get_effectiveness_trend` direction
+        (improving +10%, degrading -10%). Falls back to aggregate-only ranking
+        when history is too short for a trend. Deterministic; no LLM calls.
+        """
+        with self._lock:
+            ids = [gid for gid, ge in self.gauntlet_aggregates.items()
+                   if not problem_type or problem_type in getattr(ge, "effective_problem_types", [])]
+        ranked = []
+        for gid in ids:
+            summary = self.get_gauntlet_summary(gid)
+            if not summary:
+                continue
+            trend = self.get_effectiveness_trend(gid)
+            boost = 1.0
+            if trend:
+                if trend["direction"] == "improving":
+                    boost = 1.10
+                elif trend["direction"] == "degrading":
+                    boost = 0.90
+            score = (float(summary.get("detection_rate", 0.0)) * boost * 10.0
+                     + float(summary.get("precision", 0.0)) * 5.0)
+            ranked.append({"gauntlet_id": gid,
+                           "gauntlet_name": summary.get("gauntlet_name"),
+                           "gauntlet_type": summary.get("gauntlet_type"),
+                           "predicted_score": score,
+                           "trend_direction": (trend or {}).get("direction", "unknown"),
+                           "detection_rate": summary.get("detection_rate"),
+                           "precision": summary.get("precision"),
+                           "summary": summary})
+        ranked.sort(key=lambda x: x["predicted_score"], reverse=True)
+        return ranked[: max(1, int(limit))]
+
     def save_to_file(self, filepath: str):
         """
         Save effectiveness data to file.

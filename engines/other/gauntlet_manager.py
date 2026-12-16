@@ -115,8 +115,99 @@ try:
 except ImportError:
     TEAM_SYSTEM_AVAILABLE = False
 
+# Native OpenEvolve gauntlet library flag (in-process, no HTTP).
+try:
+    from gauntlet_types import NATIVE_GAUNTLET_AVAILABLE  # type: ignore
+except ImportError:
+    try:
+        from openevolve.gauntlets.loongflow_gauntlet import LoongFlowGauntletEvaluator  # type: ignore
+        NATIVE_GAUNTLET_AVAILABLE = True
+    except ImportError:
+        NATIVE_GAUNTLET_AVAILABLE = False
+
 GAUNTLETS_FILE = "gauntlets.json" # Name of the file used for persisting gauntlet data.
 logger = logging.getLogger(__name__)
+
+
+def get_open_evolve_client():
+    """Defensively resolve OpenEvolveClient (real LLM path); None if unavailable.
+
+    Never raises: callers must honestly degrade when the client is missing
+    instead of faking a pass.
+    """
+    try:
+        from openevolve_client import OpenEvolveClient  # type: ignore
+        return OpenEvolveClient()
+    except Exception:
+        return None
+
+
+def check_evaluator_health(evaluator: Any = None) -> Dict[str, Any]:
+    """Health check for evaluator dependencies (teams, gauntlet types, LLM client).
+
+    Returns a structured dict; never raises.
+    """
+    health: Dict[str, Any] = {
+        "gauntlet_types": bool(GAUNTLET_TYPES_AVAILABLE),
+        "team_system": bool(TEAM_SYSTEM_AVAILABLE),
+        "native_gauntlet": bool(NATIVE_GAUNTLET_AVAILABLE),
+    }
+    try:
+        client = get_open_evolve_client()
+        health["llm_client"] = client is not None
+        if client is not None and hasattr(client, "health_check"):
+            try:
+                health["llm_reachable"] = bool(client.health_check())
+            except Exception as e:
+                health["llm_reachable"] = False
+                health["llm_error"] = str(e)
+        else:
+            health["llm_reachable"] = None  # unknown without a health endpoint
+    except Exception as e:
+        health["llm_client"] = False
+        health["llm_error"] = str(e)
+    if evaluator is not None:
+        health["evaluator_present"] = True
+        for attr in ("red_team", "blue_team", "evaluator_team"):
+            try:
+                health[attr] = getattr(evaluator, attr, None) is not None
+            except Exception:
+                health[attr] = False
+    health["healthy"] = bool(health.get("gauntlet_types")) or bool(health.get("native_gauntlet"))
+    return health
+
+
+def call_with_retry(
+    func: Callable,
+    *args: Any,
+    max_retries: int = 3,
+    backoff_seconds: float = 1.0,
+    backoff_factor: float = 2.0,
+    retry_on: Union[type, Tuple[type, ...]] = Exception,
+    **kwargs: Any,
+) -> Any:
+    """Call ``func`` with exponential backoff; re-raise the last error.
+
+    Honest degradation: never synthesizes a success value — callers decide
+    how to degrade (structured error, never fake pass).
+    """
+    delay = max(0.0, float(backoff_seconds))
+    last_error: Optional[BaseException] = None
+    for attempt in range(max(0, int(max_retries)) + 1):
+        try:
+            return func(*args, **kwargs)
+        except retry_on as e:
+            last_error = e
+            if attempt >= int(max_retries):
+                break
+            try:
+                time.sleep(delay)
+            except Exception:
+                pass
+            delay *= float(backoff_factor)
+    if last_error is not None:
+        raise last_error
+    raise RuntimeError("call_with_retry: no attempts made")
 
 
 @dataclass
@@ -517,16 +608,35 @@ class GauntletEvaluator:
         start_time = time.time()
         execution_id = str(uuid.uuid4())
 
-        # Evaluate all rounds
+        # Evaluate all rounds with health check + retry/backoff.
+        # Verdicts aggregate real sub-gauntlet results; no hardcoded passes.
+        health = check_evaluator_health(self)
+        self.logger.info(f"Gauntlet health before execution: {health}")
+        max_retries = int(context.get("max_retries", 2))
+        backoff = float(context.get("retry_backoff_seconds", 1.0))
         round_results = []
         for round_num, round_rule in enumerate(gauntlet.rounds, 1):
-            result = self.evaluate_round(round_num, round_rule, solution_content, context)
+            try:
+                result = call_with_retry(
+                    self.evaluate_round, round_num, round_rule, solution_content, context,
+                    max_retries=max_retries, backoff_seconds=backoff,
+                )
+            except Exception as e:
+                self.logger.error(f"Round {round_num} failed after retries: {e}")
+                result = {
+                    "round": round_num,
+                    "passed": False,
+                    "score": 0.0,
+                    "error": f"evaluator failed after retries: {e}",
+                    "health": health,
+                    "execution_time": 0.0,
+                }
             round_results.append(RoundResult(
                 round_number=round_num,
-                passed=result.get("passed", False),
-                score=result.get("score", 0.0),
-                feedback=result.get("feedback", ""),
-                execution_time=result.get("execution_time", 0.0),
+                passed=bool(result.get("passed", False)),
+                score=float(result.get("score", 0.0)),
+                feedback=result.get("feedback", result.get("error", "")),
+                execution_time=float(result.get("execution_time", 0.0)),
                 details=result
             ))
 
@@ -2016,7 +2126,7 @@ Suggest improvements to make the gauntlet more effective. Return JSON with sugge
     def list_advanced_gauntlet_types(self) -> Dict[str, str]:
         """
         List all available advanced gauntlet types.
-        
+
         Returns:
             Dict mapping gauntlet type names to descriptions
         """
@@ -2035,3 +2145,123 @@ Suggest improvements to make the gauntlet more effective. Return JSON with sugge
                 "temporal": "Time-series validation",
                 "cross_validation": "K-fold style validation"
             }
+
+
+def execute_gauntlet_native(
+    solution: str,
+    problem: str = "",
+    domain: str = "general",
+    context: Optional[Dict[str, Any]] = None,
+    config: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """In-process native gauntlet execution for the service layer.
+
+    This is the clean entry point the FastAPI service should call (the service
+    agent owns HTTP wiring; this function performs no I/O beyond the evaluator).
+    It drives the native ``LoongFlowGauntletEvaluator`` from
+    ``core-projects/openevolve/openevolve/gauntlets`` when
+    ``NATIVE_GAUNTLET_AVAILABLE`` is true, and returns a structured error
+    otherwise — never a fake pass.
+
+    Args:
+        solution: Solution text to evaluate.
+        problem: Problem statement text.
+        domain: Domain label (e.g. "general", "code", "physics").
+        context: Extra evaluator context (language, thresholds, retries).
+        config: Native evaluator config overrides.
+
+    Returns:
+        Dict with keys: passed(bool), overall_score(float), confidence(float),
+        feedback(str), strengths(list), weaknesses(list), suggestions(list),
+        native_available(bool), evaluation_time(float), and on failure
+        ``error`` with ``passed=False``.
+    """
+    import asyncio as _asyncio
+
+    ctx = dict(context or {})
+    cfg = dict(config or {})
+    start = time.time()
+    if not NATIVE_GAUNTLET_AVAILABLE:
+        return {
+            "passed": False,
+            "overall_score": 0.0,
+            "confidence": 0.0,
+            "feedback": "Native gauntlet unavailable: openevolve.gauntlets not importable",
+            "strengths": [],
+            "weaknesses": [],
+            "suggestions": [],
+            "native_available": False,
+            "evaluation_time": time.time() - start,
+            "error": "NATIVE_GAUNTLET_AVAILABLE is False",
+        }
+    try:
+        from gauntlet_types import NativeLoongFlowGauntletEvaluator  # type: ignore
+        try:
+            import importlib.util as _ilu
+            from pathlib import Path as _Path
+            _cand = _Path(__file__).resolve().parents[1].joinpath(
+                "..", "core-projects", "openevolve", "openevolve", "gauntlets", "loongflow_gauntlet.py"
+            ).resolve()
+            _cfg_cls = None
+            if _cand.is_file():
+                _spec = _ilu.spec_from_file_location("_native_loong_cfg", str(_cand))
+                if _spec and _spec.loader:
+                    _mod = _ilu.module_from_spec(_spec)
+                    _spec.loader.exec_module(_mod)  # type: ignore
+                    _cfg_cls = getattr(_mod, "LoongFlowGauntletConfig", None)
+            if _cfg_cls is None:
+                from openevolve.gauntlets.loongflow_gauntlet import LoongFlowGauntletConfig as _cfg_cls  # type: ignore
+            native_cfg = _cfg_cls(
+                quality_threshold=float(cfg.get("quality_threshold", ctx.get("quality_threshold", 0.5))),
+                max_evaluations=int(cfg.get("max_evaluations", ctx.get("max_evaluations", 50))),
+            )
+        except Exception:
+            native_cfg = None
+        evaluator = NativeLoongFlowGauntletEvaluator(config=native_cfg) if native_cfg is not None else NativeLoongFlowGauntletEvaluator()
+
+        async def _run():
+            outcome = evaluator.evaluate(
+                solution=solution, problem=problem or solution,
+                domain=domain, context=ctx,
+            )
+            if _asyncio.iscoroutine(outcome):
+                outcome = await outcome
+            return outcome
+
+        try:
+            result = _asyncio.run(_run())
+        except RuntimeError:
+            # Already inside an event loop (service context): run in a fresh thread.
+            import concurrent.futures as _fut
+            with _fut.ThreadPoolExecutor(max_workers=1) as pool:
+                fut = pool.submit(lambda: _asyncio.run(_run()))
+                result = fut.result(
+                    timeout=float(cfg.get("evaluation_timeout", ctx.get("evaluation_timeout", 60)))
+                )
+        score = float(getattr(result, "overall_score", getattr(result, "score", 0.0)) or 0.0)
+        threshold = float(cfg.get("quality_threshold", ctx.get("quality_threshold", 0.5)))
+        return {
+            "passed": bool(score >= threshold and getattr(result, "passed", score >= threshold)),
+            "overall_score": score,
+            "confidence": float(getattr(result, "confidence", 0.0) or 0.0),
+            "feedback": str(getattr(result, "feedback", "")),
+            "strengths": list(getattr(result, "strengths", []) or []),
+            "weaknesses": list(getattr(result, "weaknesses", []) or []),
+            "suggestions": list(getattr(result, "suggestions", []) or []),
+            "native_available": True,
+            "evaluation_time": time.time() - start,
+        }
+    except Exception as e:
+        logger.error(f"Native gauntlet execution failed: {e}")
+        return {
+            "passed": False,
+            "overall_score": 0.0,
+            "confidence": 0.0,
+            "feedback": f"Native gauntlet error: {e}",
+            "strengths": [],
+            "weaknesses": [],
+            "suggestions": [],
+            "native_available": True,
+            "evaluation_time": time.time() - start,
+            "error": str(e),
+        }

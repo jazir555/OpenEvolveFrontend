@@ -1303,6 +1303,41 @@ class KnowledgeIntegrationManager:
 _global_manager: Optional[KnowledgeIntegrationManager] = None
 
 
+class LocalKnowledgeConnector(KnowledgeSourceConnector):
+    """Concrete in-memory connector: real keyword-ranked query, no network.
+
+    Implements :meth:`KnowledgeSourceConnector.query` for real over a
+    caller-supplied corpus, so the abstract ``query`` has a working
+    non-network implementation alongside the HTTP sources.
+    """
+
+    def __init__(self, name: str = "local", documents: Optional[List[Dict[str, Any]]] = None):
+        super().__init__(KnowledgeSourceConfig(
+            name=name, source_type=KnowledgeSourceType.DOCUMENT))
+        self.documents = list(documents or [])
+
+    def add(self, content: str, metadata: Optional[Dict[str, Any]] = None) -> None:
+        self.documents.append({"content": content, "metadata": metadata or {}})
+
+    def query(self, context: Dict[str, Any]) -> List[KnowledgeItem]:
+        self._apply_rate_limit()
+        terms = str(context.get("query", "") or "").lower().split()
+        limit = int(context.get("limit", 5) or 5)
+        scored: List[KnowledgeItem] = []
+        for doc in self.documents:
+            content = str(doc.get("content", "") if isinstance(doc, dict) else doc)
+            low = content.lower()
+            hits = sum(1 for term in terms if term and term in low)
+            if not terms or hits:
+                score = (hits / max(1, len(terms))) if terms else 0.5
+                scored.append(KnowledgeItem(
+                    source=self.config.name, content=content[:2000],
+                    relevance_score=round(min(1.0, score + 0.1), 3),
+                    metadata=doc.get("metadata", {}) if isinstance(doc, dict) else {}))
+        scored.sort(key=lambda item: item.relevance_score, reverse=True)
+        return scored[: max(1, limit)]
+
+
 def get_knowledge_integration_manager() -> KnowledgeIntegrationManager:
     """Get or create the global knowledge integration manager."""
     global _global_manager
@@ -1310,6 +1345,7 @@ def get_knowledge_integration_manager() -> KnowledgeIntegrationManager:
         _global_manager = KnowledgeIntegrationManager()
         # Register default sources
         _global_manager.register_source("wikipedia", WikipediaKnowledgeSource())
+        _global_manager.register_connector(LocalKnowledgeConnector())
     return _global_manager
 
 

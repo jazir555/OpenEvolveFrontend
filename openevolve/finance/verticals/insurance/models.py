@@ -11,16 +11,51 @@ core_projects_path = Path(__file__).parent.parent.parent.parent.parent / "core-p
 if str(core_projects_path) not in sys.path:
     sys.path.insert(0, str(core_projects_path))
 
-# Import and re-export from core-projects
-try:
-    # Import the core-projects models module directly by file path to avoid circular import
-    models_module_path = core_projects_path / "openevolve" / "finance" / "verticals" / "insurance" / "models.py"
+# Import and re-export from core-projects.
+# Single canonical load: the core models file must exist under exactly one
+# module identity regardless of import order. The core insurance
+# __init__.py (exec'd by the sibling frontend __init__.py) creates the same
+# file as 'openevolve_core_finance_insurance.models' via its relative
+# `from .models import ...`, so both names are aliased to one module object.
+_CANONICAL_MODELS_NAME = "openevolve_core_insurance_models"
+_PKG_MODELS_NAME = "openevolve_core_finance_insurance.models"
 
-    spec = importlib.util.spec_from_file_location("openevolve_core_insurance_models", models_module_path)
-    if spec and spec.loader:
-        core_module = importlib.util.module_from_spec(spec)
-        sys.modules['openevolve_core_insurance_models'] = core_module
-        spec.loader.exec_module(core_module)
+
+def _get_canonical_core_models():
+    existing = sys.modules.get(_CANONICAL_MODELS_NAME)
+    if existing is not None:
+        return existing
+    pkg_existing = sys.modules.get(_PKG_MODELS_NAME)
+    if pkg_existing is not None:
+        sys.modules[_CANONICAL_MODELS_NAME] = pkg_existing
+        return pkg_existing
+    return None
+
+
+try:
+    # Reuse whichever canonical copy loaded first (order-independent).
+    core_module = _get_canonical_core_models()
+    if core_module is None:
+        # Import the core-projects models module directly by file path to avoid circular import
+        models_module_path = core_projects_path / "openevolve" / "finance" / "verticals" / "insurance" / "models.py"
+
+        spec = importlib.util.spec_from_file_location(_CANONICAL_MODELS_NAME, models_module_path)
+        if spec and spec.loader:
+            core_module = importlib.util.module_from_spec(spec)
+            sys.modules[_CANONICAL_MODELS_NAME] = core_module
+            sys.modules[_PKG_MODELS_NAME] = core_module
+            spec.loader.exec_module(core_module)
+            # exec_module may replace entries; re-pin both names to one object.
+            sys.modules[_PKG_MODELS_NAME] = core_module
+            sys.modules[_CANONICAL_MODELS_NAME] = core_module
+        else:
+            raise ImportError("Could not load core-projects insurance models module")
+    else:
+        # Pin both names to the single shared module object.
+        sys.modules[_PKG_MODELS_NAME] = core_module
+        sys.modules[_CANONICAL_MODELS_NAME] = core_module
+
+    if core_module is not None:
 
         # Extract all the classes we need
         CreditRating = core_module.CreditRating

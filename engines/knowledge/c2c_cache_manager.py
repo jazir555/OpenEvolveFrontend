@@ -627,6 +627,111 @@ def reset_cache_manager():
     _global_cache_manager = None
 
 
+# ---------------------------------------------------------------------------
+# Gauntlet problem-result cache (CACHE docs: TTL/LRU/SHA256 problem hash)
+#
+# Problem statements are hashed with SHA-256 over a canonical JSON encoding
+# so identical problems share cache entries regardless of key order or
+# whitespace. Memory backend is InMemoryCache (TTL + LRU enforced);
+# RedisCacheBackend is used when the manager config enables redis AND the
+# redis package is installed. Backend choice is always reported honestly.
+# ---------------------------------------------------------------------------
+
+def problem_hash(problem: Any) -> str:
+    """SHA-256 hex digest of a canonical JSON encoding of the problem."""
+    try:
+        canonical = json.dumps(problem, sort_keys=True, separators=(",", ":"),
+                               default=str)
+    except (TypeError, ValueError):
+        canonical = str(problem)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+class GauntletProblemCache:
+    """TTL/LRU problem-result cache with memory backend + Redis when available."""
+
+    NAMESPACE = "gauntlet:problem:"
+
+    def __init__(self, max_size: int = 2000, default_ttl: Optional[float] = 3600,
+                 backend: str = "auto",
+                 redis_host: str = "localhost", redis_port: int = 6379,
+                 redis_db: int = 0,
+                 redis_password: Optional[str] = None):
+        self.default_ttl = default_ttl
+        self.backend_name = "memory"
+        self.memory = InMemoryCache(max_size=max_size)
+        self.redis: Optional["RedisCacheBackend"] = None
+        if backend in ("auto", "redis") and REDIS_AVAILABLE:
+            try:
+                self.redis = RedisCacheBackend(
+                    host=redis_host, port=redis_port, db=redis_db,
+                    password=redis_password)
+                # Probe the connection; fall back to memory on failure.
+                self.redis.client.ping()
+                self.backend_name = "redis"
+            except Exception as exc:
+                logger.warning("Gauntlet Redis unavailable, using memory: %s", exc)
+                self.redis = None
+        logger.info("GauntletProblemCache initialized (backend=%s)",
+                    self.backend_name)
+
+    def _key(self, problem: Any, gauntlet_id: str = "") -> str:
+        return f"{self.NAMESPACE}{gauntlet_id}:{problem_hash(problem)}"
+
+    def get(self, problem: Any, gauntlet_id: str = "") -> Optional[Any]:
+        key = self._key(problem, gauntlet_id)
+        if self.redis is not None:
+            value = self.redis.get(key)
+            if value is not None:
+                return value
+        return self.memory.get(key)
+
+    def set(self, problem: Any, result: Any, gauntlet_id: str = "",
+            ttl: Optional[float] = None) -> bool:
+        key = self._key(problem, gauntlet_id)
+        ok = self.memory.set(key, result,
+                             ttl=self.default_ttl if ttl is None else ttl)
+        if self.redis is not None:
+            ok = self.redis.set(
+                key, result,
+                ttl=self.default_ttl if ttl is None else ttl) and ok
+        return ok
+
+    def invalidate(self, problem: Any, gauntlet_id: str = "") -> bool:
+        key = self._key(problem, gauntlet_id)
+        cleared = self.memory.delete(key)
+        if self.redis is not None:
+            cleared = self.redis.delete(key) or cleared
+        return cleared
+
+    def get_stats(self) -> Dict[str, Any]:
+        stats = {"backend": self.backend_name,
+                 "memory": self.memory.get_stats()}
+        if self.redis is not None:
+            stats["redis"] = self.redis.get_stats()
+        else:
+            stats["redis"] = {"available": REDIS_AVAILABLE,
+                              "reason": "not configured or unreachable"}
+        return stats
+
+
+_gauntlet_cache: Optional[GauntletProblemCache] = None
+
+
+def get_gauntlet_cache(**kwargs) -> GauntletProblemCache:
+    """Get or create the shared GauntletProblemCache (kwargs on first call)."""
+    global _gauntlet_cache
+    if _gauntlet_cache is None:
+        _gauntlet_cache = GauntletProblemCache(**kwargs)
+    return _gauntlet_cache
+
+
+def reset_gauntlet_cache() -> None:
+    """Reset the shared GauntletProblemCache (tests)."""
+    global _gauntlet_cache
+    _gauntlet_cache = None
+
+
 __all__ = [
     'C2CCacheManager',
     'EnsembleCacheConfig',
@@ -635,4 +740,8 @@ __all__ = [
     'RedisCacheBackend',
     'get_cache_manager',
     'reset_cache_manager',
+    'problem_hash',
+    'GauntletProblemCache',
+    'get_gauntlet_cache',
+    'reset_gauntlet_cache',
 ]

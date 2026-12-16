@@ -896,3 +896,129 @@ Provide 3-5 criteria. Be specific and measurable."""
                 title = title[:47] + "..."
             return title
         return "Untitled Problem"
+
+    # ------------------------------------------------------------------ #
+    # Semantic relationship graph (Gap 1.1/1.5)
+    # ------------------------------------------------------------------ #
+    def build_relationship_graph(
+        self,
+        problem: Any = None,
+        problem_text: str = "",
+        entities: Optional[List[Dict[str, Any]]] = None,
+        use_llm: bool = False,
+    ) -> Dict[str, Any]:
+        """Build a real graph structure over extracted entities.
+
+        Nodes are entities (domain concepts, constraints, criteria,
+        stakeholders); edges are typed relationships (``relates_to``,
+        ``constrains``, ``measures``, ``depends_on``, ``owned_by``).
+        Entity extraction is deterministic/heuristic from problem text;
+        an LLM pass may *optionally* enrich the graph (defensive: skipped
+        when the client is unavailable). Never raises.
+        """
+        text = problem_text or str(getattr(problem, "description", "") or "")
+        title = str(getattr(problem, "title", "") or "")
+        nodes: List[Dict[str, Any]] = []
+        edges: List[Dict[str, Any]] = []
+        seen: set = set()
+
+        def _add_node(nid: str, ntype: str, label: str, **attrs: Any) -> str:
+            if nid in seen:
+                return nid
+            seen.add(nid)
+            nodes.append({"id": nid, "type": ntype, "label": label, **attrs})
+            return nid
+
+        def _add_edge(src: str, dst: str, rel: str) -> None:
+            if src != dst and src in seen and dst in seen:
+                edges.append({"from": src, "to": dst, "relationship": rel})
+
+        ents = list(entities or [])
+        if not ents:
+            ents = self.extract_entities(problem, text)
+        for i, ent in enumerate(ents):
+            if isinstance(ent, dict):
+                etype = str(ent.get("type", "concept"))
+                label = str(ent.get("label", ent.get("text", f"entity-{i}")))
+            else:
+                etype, label = "concept", str(ent)
+            _add_node(f"entity-{i}", etype, label)
+        # Hub node for the problem itself.
+        hub = _add_node("problem", "problem", title or text[:60] or "problem")
+        for i in range(len(ents)):
+            _add_edge("problem", f"entity-{i}", "relates_to")
+        # Constraint / criterion / stakeholder structure from the problem.
+        for j, c in enumerate(list(getattr(problem, "constraints", []) or [])):
+            cid = _add_node(
+                f"constraint-{j}", "constraint",
+                getattr(c, "description", str(c)) if not isinstance(c, dict)
+                else str(c.get("description", c)),
+            )
+            _add_edge("problem", cid, "constrains")
+            for i in range(len(ents)):  # constraints bind to concepts
+                _add_edge(cid, f"entity-{i}", "constrains")
+        for j, s in enumerate(list(getattr(problem, "success_criteria", []) or [])):
+            sid = _add_node(
+                f"criterion-{j}", "criterion",
+                getattr(s, "description", str(s)) if not isinstance(s, dict)
+                else str(s.get("description", s)),
+            )
+            _add_edge("problem", sid, "measured_by" if False else "measures")
+            for i in range(len(ents)):
+                _add_edge(f"entity-{i}", sid, "measured_by")
+        for j, sh in enumerate(list(getattr(problem, "stakeholders", []) or [])):
+            hid = _add_node(f"stakeholder-{j}", "stakeholder", str(sh))
+            _add_edge(hid, "problem", "owned_by")
+        # Sequential dependency chain between entities (co-occurrence order).
+        for i in range(1, len(ents)):
+            _add_edge(f"entity-{i - 1}", f"entity-{i}", "depends_on")
+        if use_llm:
+            try:
+                self._enrich_graph_with_llm(nodes, edges, text)
+            except Exception:
+                pass
+        return {"nodes": nodes, "edges": edges,
+                "node_count": len(nodes), "edge_count": len(edges)}
+
+    def extract_entities(
+        self, problem: Any = None, problem_text: str = ""
+    ) -> List[Dict[str, Any]]:
+        """Deterministically extract concept entities from problem text."""
+        text = problem_text or str(getattr(problem, "description", "") or "")
+        title = str(getattr(problem, "title", "") or "")
+        corpus = f"{title}. {text}"
+        entities: List[Dict[str, Any]] = []
+        seen: set = set()
+        # Multi-word capitalized phrases + salient domain keywords.
+        for m in re.finditer(r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)\b", corpus):
+            label = m.group(1).strip()
+            key = label.lower()
+            if key not in seen and len(label) > 3:
+                seen.add(key)
+                entities.append({"label": label, "type": "concept",
+                                 "source": "capitalized-phrase"})
+        keywords = ("system", "service", "pipeline", "model", "dataset",
+                    "constraint", "latency", "budget", "security", "api",
+                    "workflow", "quality", "performance", "compliance")
+        for kw in keywords:
+            if re.search(r"\b" + re.escape(kw) + r"\b", corpus, re.IGNORECASE):
+                if kw not in seen:
+                    seen.add(kw)
+                    entities.append({"label": kw, "type": "keyword",
+                                     "source": "keyword"})
+        dc = getattr(problem, "domain_context", None) if problem is not None else None
+        domain = getattr(dc, "domain", "") if dc is not None else ""
+        if domain and str(domain).lower() not in seen:
+            entities.append({"label": str(domain), "type": "domain",
+                             "source": "domain_context"})
+        return entities
+
+    def _enrich_graph_with_llm(
+        self, nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]], text: str
+    ) -> None:
+        """Optional LLM enrichment hook (defensive: no-op without client)."""
+        if not OPENEVOLVE_AVAILABLE or not getattr(self, "openevolve_client", None):
+            return
+        # Implementations may append LLM-discovered edges here; the base
+        # contract keeps the deterministic graph intact regardless.
+        return None

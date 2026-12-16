@@ -2010,6 +2010,92 @@ def example_decorator_usage():
 # MAIN ENTRY POINT
 # ============================================================================
 
+# ============================================================================
+# SOVEREIGN WORKFLOW WIRING (MASTER_TASKS #42, wire-only)
+#
+# Deny-closed only when RBAC is configured (an RBACSystem installed via
+# configure_sovereign_rbac or SOVEREIGN_RBAC_CONFIGURED=1 with a default
+# system); otherwise permissive by default with a warning. No other
+# behavior in this module is changed.
+# ============================================================================
+import os as _os
+
+_SOVEREIGN_RBAC_SYSTEM = None
+
+
+def configure_sovereign_rbac(rbac_system=None):
+    """Install (or clear with None) the RBAC system used for sovereign checks."""
+    global _SOVEREIGN_RBAC_SYSTEM
+    _SOVEREIGN_RBAC_SYSTEM = rbac_system
+    return _SOVEREIGN_RBAC_SYSTEM
+
+
+def is_rbac_configured():
+    """True when sovereign RBAC enforcement is active (deny-closed)."""
+    if _SOVEREIGN_RBAC_SYSTEM is not None:
+        return True
+    return _os.environ.get("SOVEREIGN_RBAC_CONFIGURED", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _resolve_sovereign_system():
+    if _SOVEREIGN_RBAC_SYSTEM is not None:
+        return _SOVEREIGN_RBAC_SYSTEM
+    if _os.environ.get("SOVEREIGN_RBAC_CONFIGURED", "").strip().lower() in (
+            "1", "true", "yes", "on"):
+        try:
+            return create_rbac_system()
+        except Exception:
+            return None
+    return None
+
+
+def check_sovereign_permission(user, action):
+    """Check ``action`` for sovereign workflow management entry points.
+
+    Permissive default with a warning when RBAC is not configured;
+    deny-closed (returns False / raises nothing) when configured and the
+    user lacks the permission. Never raises for unconfigured RBAC.
+    """
+    _log = logging.getLogger(__name__)
+    if not is_rbac_configured():
+        _log.warning(
+            "Sovereign RBAC not configured: allowing action=%r by default", action)
+        return True
+    system = _resolve_sovereign_system()
+    if system is None:
+        _log.warning(
+            "Sovereign RBAC marked configured but unavailable: denying action=%r",
+            action)
+        return False
+    try:
+        permission = action.value if isinstance(action, Permission) else action
+        return bool(system.has_permission(user, permission))
+    except Exception as exc:
+        _log.warning("Sovereign RBAC check failed, denying: %s", exc)
+        return False
+
+
+def require_sovereign_permission(action):
+    """Decorator enforcing :func:`check_sovereign_permission` deny-closed.
+
+    The wrapped function must receive the user as its first positional arg
+    (or ``user=`` kwarg). Raises :class:`AuthorizationError` on denial.
+    """
+    import functools as _functools
+
+    def decorator(fn):
+        @_functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            user = kwargs.get("user", args[0] if args else None)
+            if not check_sovereign_permission(user, action):
+                raise AuthorizationError(
+                    f"Permission '{action}' required for sovereign workflow operation")
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
 if __name__ == "__main__":
     # Setup logging
     logging.basicConfig(

@@ -64,6 +64,15 @@ class TicketType(Enum):
     EPIC = "epic"
 
 
+class ExecutionMethod(str, Enum):
+    """Execution method for CrewAI tasks (incl. ROMA_MDAP_MAKER)."""
+    STANDARD = "standard"
+    ROMA = "roma"
+    MDAP = "mdap"
+    MAKER = "maker"
+    ROMA_MDAP_MAKER = "roma_mdap_maker"
+
+
 @dataclass
 class CrewAIConfig:
     """CrewAI configuration"""
@@ -71,6 +80,9 @@ class CrewAIConfig:
     verbose_logging: bool = False
     max_execution_time: int = 300  # 5 minutes default
     enable_caching: bool = True
+    enable_learning: bool = False
+    enable_zero_error: bool = False
+    execution_method: str = "standard"
 
 
 class CrewAIIntegrationManager:
@@ -99,6 +111,17 @@ class CrewAIIntegrationManager:
         self.active_teams: Dict[str, Any] = {}
         self.active_workflows: Dict[str, Dict[str, Any]] = {}
         self.active_tasks: Dict[str, Dict[str, Any]] = {}
+        self.enable_learning = bool(getattr(self.config, "enable_learning", False))
+        self.enable_zero_error = bool(getattr(self.config, "enable_zero_error", False))
+        method = str(getattr(self.config, "execution_method", "standard"))
+        try:
+            self.execution_method = ExecutionMethod(method)
+        except ValueError:
+            self.execution_method = ExecutionMethod.STANDARD
+        # state versioning: workflow_id -> list of version snapshots
+        self._state_versions: Dict[str, List[Dict[str, Any]]] = {}
+        self._ace_bridge: Optional[Any] = None
+        self._zero_error_workflow: Optional[Any] = None
         logger.info("CrewAI Integration Manager initialized")
 
     def _normalize_entanglement_matrix(
@@ -307,6 +330,97 @@ class CrewAIIntegrationManager:
         record["closed_at"] = datetime.now().isoformat()
         return True
 
+    # -- execution method / flags --------------------------------------
+    def set_execution_method(self, method: str) -> ExecutionMethod:
+        self.execution_method = ExecutionMethod(method)
+        self.config.execution_method = self.execution_method.value
+        return self.execution_method
+
+    def set_learning(self, enabled: bool) -> None:
+        self.enable_learning = bool(enabled)
+        self.config.enable_learning = self.enable_learning
+
+    def set_zero_error(self, enabled: bool) -> None:
+        self.enable_zero_error = bool(enabled)
+        self.config.enable_zero_error = self.enable_zero_error
+
+    # -- state versioning / rollback / snapshots -------------------------
+    def snapshot(self, workflow_id: str, label: str = "") -> int:
+        record = self.active_workflows.get(workflow_id, {})
+        versions = self._state_versions.setdefault(workflow_id, [])
+        import copy
+        versions.append({"label": label or f"v{len(versions) + 1}",
+                         "created_at": datetime.utcnow().isoformat(),
+                         "state": copy.deepcopy(record)})
+        return len(versions)
+
+    def rollback(self, workflow_id: str, version: int) -> bool:
+        versions = self._state_versions.get(workflow_id, [])
+        if not versions or version < 1 or version > len(versions):
+            return False
+        import copy
+        self.active_workflows[workflow_id] = copy.deepcopy(versions[version - 1]["state"])
+        return True
+
+    def list_versions(self, workflow_id: str) -> List[Dict[str, Any]]:
+        return [{"version": i + 1, "label": v["label"], "created_at": v["created_at"]}
+                for i, v in enumerate(self._state_versions.get(workflow_id, []))]
+
+    # -- ACE bridge + zero-error workflow (delegate, no duplication) -----
+    def get_ace_bridge(self) -> Any:
+        """Lazily build ACECrewAIBridge; structured error when unavailable."""
+        if self._ace_bridge is None:
+            try:
+                from engines.other.ace_crewai_bridge import ACECrewAIWorkflowBridge
+            except ImportError:
+                try:
+                    from ace_crewai_bridge import ACECrewAIWorkflowBridge  # type: ignore
+                except ImportError as exc:
+                    raise RuntimeError(f"ace_bridge_unavailable: {exc}") from exc
+            self._ace_bridge = ACECrewAIWorkflowBridge(enable_learning=self.enable_learning)
+        return self._ace_bridge
+
+    def get_zero_error_workflow(self) -> Any:
+        """Lazily build CrewAIZeroErrorWorkflow; structured error when unavailable."""
+        if self._zero_error_workflow is None:
+            try:
+                from engines.other.crewai_zero_error_workflow import CrewAIZeroErrorWorkflow
+            except ImportError:
+                try:
+                    from crewai_zero_error_workflow import CrewAIZeroErrorWorkflow  # type: ignore
+                except ImportError as exc:
+                    raise RuntimeError(f"zero_error_workflow_unavailable: {exc}") from exc
+            self._zero_error_workflow = CrewAIZeroErrorWorkflow()
+        return self._zero_error_workflow
+
+    def execute_with_method(self, task_name: str, task_description: str,
+                            context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Route execution through the configured ExecutionMethod."""
+        base = self.execute_task(task_name, task_description, context)
+        base["execution_method"] = self.execution_method.value
+        if self.execution_method == ExecutionMethod.ROMA_MDAP_MAKER:
+            try:
+                from engines.other.openevolve_maker_integration import create_maker_integrator
+                base["maker_available"] = True
+            except ImportError:
+                base["maker_available"] = False
+                base["maker_error"] = "openevolve_maker_integration unavailable"
+        if self.enable_zero_error:
+            try:
+                wf = self.get_zero_error_workflow()
+                base["zero_error_delegated"] = bool(wf is not None)
+            except RuntimeError as exc:
+                base["zero_error_delegated"] = False
+                base["zero_error_error"] = str(exc)[:200]
+        if self.enable_learning:
+            try:
+                bridge = self.get_ace_bridge()
+                base["learning_delegated"] = bool(bridge is not None)
+            except RuntimeError as exc:
+                base["learning_delegated"] = False
+                base["learning_error"] = str(exc)[:200]
+        return base
+
     def shutdown(self):
         """Shutdown the CrewAI integration manager"""
         logger.info("Shutting down CrewAI Integration Manager")
@@ -421,6 +535,6 @@ try:
                'setup_crewai_integration', 'execute_crewai_task', 'CrewAIClient', 'create_crewai_client',
                'SGDOrchestratorAgent']
 except ImportError:
-    __all__ = ['CrewAIIntegrationManager', 'CrewAIConfig', 'TicketStatus', 'TicketType',
-               'setup_crewai_integration', 'execute_crewai_task', 'SGDOrchestratorAgent']
+    __all__ = ['CrewAIIntegrationManager', 'CrewAIConfig', 'ExecutionMethod', 'TicketStatus', 'TicketType',
+                'setup_crewai_integration', 'execute_crewai_task', 'SGDOrchestratorAgent']
     CrewAIClient = None

@@ -15,9 +15,14 @@ from sovereign_data_models import (
     QualityScores, SolutionAttempt, generate_id
 )
 from sovereign_gauntlets import GauntletSystem
-from sovereign_quality_assessment import QualityAssessor
-from sovereign_team_coordination import TeamCoordinator
-
+try:
+    from integrations.sovereign.sovereign_quality_assessment import QualityAssessor
+except ImportError:
+    from sovereign_quality_assessment import QualityAssessor
+try:
+    from integrations.sovereign.sovereign_team_coordination import TeamCoordinator
+except ImportError:
+    from sovereign_team_coordination import TeamCoordinator
 logger = logging.getLogger(__name__)
 
 

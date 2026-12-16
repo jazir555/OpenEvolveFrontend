@@ -8,11 +8,18 @@ from typing import Optional, Dict, Any
 
 from problem_analyzer import ProblemAnalyzer
 from decomposition_engine import DecompositionEngine
-from sovereign_quality_assessment import QualityAssessor
-from sovereign_refinement import RefinementCoordinator
-from sovereign_knowledge_manager import KnowledgeManager
-
-
+try:
+    from integrations.sovereign.sovereign_quality_assessment import QualityAssessor
+except ImportError:
+    from sovereign_quality_assessment import QualityAssessor
+try:
+    from integrations.sovereign.sovereign_refinement import RefinementCoordinator
+except ImportError:
+    from sovereign_refinement import RefinementCoordinator
+try:
+    from integrations.sovereign.sovereign_knowledge_manager import KnowledgeManager
+except ImportError:
+    from sovereign_knowledge_manager import KnowledgeManager
 def render_sovereign_sidebar() -> Optional[Dict[str, Any]]:
     """
     Render sovereign decomposition controls in sidebar.

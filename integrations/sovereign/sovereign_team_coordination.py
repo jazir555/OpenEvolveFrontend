@@ -16,8 +16,10 @@ from sovereign_gauntlets import GauntletSystem
 from red_team import RedTeam, IssueFinding
 from blue_team import BlueTeam
 from evaluator_team import EvaluatorTeam, EvaluationThreshold
-from sovereign_reliability import with_error_handling, ErrorSeverity
-
+try:
+    from integrations.sovereign.sovereign_reliability import with_error_handling, ErrorSeverity
+except ImportError:
+    from sovereign_reliability import with_error_handling, ErrorSeverity
 logger = logging.getLogger(__name__)
 
 

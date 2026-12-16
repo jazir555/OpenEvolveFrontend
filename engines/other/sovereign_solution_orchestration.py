@@ -718,3 +718,112 @@ async def verify_with_lean(solution: Dict[str, Any]) -> Dict[str, Any]:
             }
     except Exception as e:
         return {"verified": False, "reason": str(e), "timestamp": datetime.now().isoformat()}
+
+
+# --------------------------------------------------------------------------- #
+# Gap 7.2: ValidationResult-driven orchestration + Gap 7.3/7.4 reassembly path
+# --------------------------------------------------------------------------- #
+def validate_against_success_criteria(
+    solution: Any,
+    success_criteria: Optional[List[Any]] = None,
+    validation_method: str = "criteria-check",
+) -> "ValidationResult":
+    """Validate a solution against success criteria, returning ValidationResult.
+
+    Each criterion contributes equally; a criterion counts as satisfied when
+    its key terms appear in the solution content (deterministic, no mocks).
+    ``is_valid`` is True when every criterion is satisfied (vacuously True
+    for an empty criteria list). Never raises.
+    """
+    criteria = list(success_criteria or [])
+    content = ""
+    try:
+        content = str(getattr(solution, "solution_content", None)
+                      or getattr(solution, "final_content", None)
+                      or getattr(solution, "content", None) or solution or "")
+    except Exception:
+        content = ""
+    satisfied = 0
+    details: Dict[str, Any] = {"per_criterion": []}
+    try:
+        import re as _re
+        lowered = content.lower()
+        for c in criteria:
+            desc = (c.get("description", "") if isinstance(c, dict)
+                    else str(getattr(c, "description", c)))
+            terms = [w for w in _re.findall(r"[a-z0-9]+", desc.lower())
+                     if len(w) > 3][:6]
+            hit = any(t in lowered for t in terms) if terms else (desc.lower() in lowered)
+            details["per_criterion"].append({"criterion": desc, "satisfied": bool(hit)})
+            if hit:
+                satisfied += 1
+        confidence = (satisfied / len(criteria)) if criteria else 1.0
+    except Exception:
+        confidence = 0.0
+    try:
+        return ValidationResult(
+            id=generate_id("validation"), is_valid=confidence >= 1.0,
+            confidence=confidence, validation_method=validation_method,
+            validated_at=datetime.now(), details=details, metadata={},
+        )
+    except Exception:  # fallback stand-ins expose the same attributes
+        return ValidationResult(id=generate_id("validation"), is_valid=confidence >= 1.0,
+                                confidence=confidence, validation_method=validation_method,
+                                details=details)
+
+
+def orchestrate_stage4_stage5(
+    sub_solutions: List[Any],
+    success_criteria: Optional[List[Any]] = None,
+    solution_attempts_by_sub: Optional[Dict[str, List[Any]]] = None,
+    reassemble_fn: Any = None,
+) -> Dict[str, Any]:
+    """Stage 4/5 orchestration with conflict-detection routing (Gap 7.3/7.4).
+
+    - Validates each sub-solution against ``success_criteria``
+      (Gap 7.2: ValidationResult is actually invoked).
+    - Detects content conflicts between sub-solutions; when a conflict is
+      found the result routes to the **reassembly path** via ``reassemble_fn``
+      (or the lazy ``problem_recomposition`` assembler) instead of a silent
+      fallback merge. Returns a dict with ``path`` (``"direct"`` or
+      ``"reassembly"``), ``validation_results``, ``conflicts`` and ``result``.
+    """
+    from sovereign_data_models import ValidationResult as _VR  # noqa: F401 (re-export check)
+    validations = [validate_against_success_criteria(s, success_criteria)
+                   for s in (sub_solutions or [])]
+    conflicts: List[Dict[str, Any]] = []
+    try:
+        seen: Dict[str, Any] = {}
+        for s in sub_solutions or []:
+            key = str(getattr(s, "sub_problem_id", getattr(s, "id", "")))
+            content = str(getattr(s, "solution_content", getattr(s, "final_content", "")) or "")
+            if key in seen and seen[key] != content and content:
+                conflicts.append({"type": "content-conflict", "sub_problem_id": key,
+                                  "severity": "high",
+                                  "description": f"Conflicting contents for {key}"})
+            seen.setdefault(key, content)
+    except Exception:
+        pass
+    if conflicts:
+        result = None
+        try:
+            fn = reassemble_fn
+            if fn is None:
+                try:
+                    from problem_recomposition import (  # type: ignore
+                        reassemble_with_conflicts as _reassemble)
+                    fn = _reassemble
+                except Exception:
+                    fn = None
+            if fn is not None:
+                result = fn(sub_solutions, conflicts,
+                            solution_attempts_by_sub=solution_attempts_by_sub)
+            else:
+                result = {"reassembled": False, "reason": "no-reassembler",
+                          "conflicts": conflicts}
+        except Exception as exc:
+            result = {"reassembled": False, "reason": str(exc), "conflicts": conflicts}
+        return {"path": "reassembly", "validation_results": validations,
+                "conflicts": conflicts, "result": result}
+    return {"path": "direct", "validation_results": validations,
+            "conflicts": [], "result": {"merged": len(sub_solutions or [])}}

@@ -33,8 +33,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import structlog
-from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel, Field
+
+try:  # pragma: no cover - import-style fallback
+    from ..core.auth import require_credentials
+except ImportError:  # pragma: no cover
+    from core.auth import require_credentials  # type: ignore[no-redef]
 
 logger = structlog.get_logger()
 
@@ -367,6 +372,20 @@ manager = PipelineRunManager()
 router = APIRouter(tags=["rese"])
 
 
+async def require_rese_key(request: Request) -> Dict[str, Any]:
+    """Strict API-key auth for RESE endpoints (docs/guides/RESE_API_REFERENCE).
+
+    ``X-API-Key`` (or ``Authorization: Bearer``) is REQUIRED: missing,
+    unknown, expired, or revoked credentials yield 401. The 60 req/min
+    per-key limit is enforced by the global rate-limit middleware.
+    """
+    ctx = require_credentials(request)
+    return {"user_id": ctx.user_id, "tenant_id": ctx.tenant_id}
+
+
+_RESE_AUTH = [Depends(require_rese_key)]
+
+
 def _response_from_record(record: RunRecord, cached: bool = False) -> Dict[str, Any]:
     with record.lock:
         result = record.result
@@ -406,13 +425,13 @@ def _response_from_record(record: RunRecord, cached: bool = False) -> Dict[str, 
     }
 
 
-@router.post("/api/v1/pipeline/run", response_model=PipelineRunResponse)
+@router.post("/api/v1/pipeline/run", response_model=PipelineRunResponse, dependencies=_RESE_AUTH)
 async def pipeline_run(req: PipelineRunRequest) -> Dict[str, Any]:
     record = await manager.run(req)
     return _response_from_record(record, cached=record.was_cached)
 
 
-@router.get("/pipeline/{pipeline_id}/status")
+@router.get("/pipeline/{pipeline_id}/status", dependencies=_RESE_AUTH)
 async def pipeline_status(pipeline_id: str) -> Dict[str, Any]:
     record = manager.get(pipeline_id)
     if record is None:
@@ -420,7 +439,7 @@ async def pipeline_status(pipeline_id: str) -> Dict[str, Any]:
     return manager.build_status(record)
 
 
-@router.get("/pipeline/{pipeline_id}/result", response_model=PipelineRunResponse)
+@router.get("/pipeline/{pipeline_id}/result", response_model=PipelineRunResponse, dependencies=_RESE_AUTH)
 async def pipeline_result(pipeline_id: str) -> Dict[str, Any]:
     record = manager.get(pipeline_id)
     if record is None:
@@ -428,7 +447,7 @@ async def pipeline_result(pipeline_id: str) -> Dict[str, Any]:
     return _response_from_record(record)
 
 
-@router.delete("/pipeline/{pipeline_id}")
+@router.delete("/pipeline/{pipeline_id}", dependencies=_RESE_AUTH)
 async def pipeline_delete(pipeline_id: str) -> Dict[str, Any]:
     record = manager.cancel(pipeline_id)
     if record is None:
@@ -439,12 +458,12 @@ async def pipeline_delete(pipeline_id: str) -> Dict[str, Any]:
     }
 
 
-@router.get("/admin/stats")
+@router.get("/admin/stats", dependencies=_RESE_AUTH)
 async def admin_stats() -> Dict[str, Any]:
     return manager.stats()
 
 
-@router.post("/admin/cache/clear")
+@router.post("/admin/cache/clear", dependencies=_RESE_AUTH)
 async def admin_cache_clear() -> Dict[str, Any]:
     cleared = manager.clear_cache()
     return {"message": "Cache cleared", "cleared_entries": cleared}
@@ -452,6 +471,37 @@ async def admin_cache_clear() -> Dict[str, Any]:
 
 @router.websocket("/ws/pipeline/{pipeline_id}")
 async def ws_pipeline(websocket: WebSocket, pipeline_id: str) -> None:
+    # RESE API key required on the socket too (header or ?api_key=).
+    # Invalid credentials -> close 4401 (unauthorized), honest and explicit.
+    try:
+        headers = {k.decode("latin1").lower(): v.decode("latin1") for k, v in websocket.headers.raw}
+    except Exception:  # pragma: no cover - defensive
+        headers = {}
+    api_key = headers.get("x-api-key")
+    if not api_key:
+        auth = headers.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            api_key = auth[7:].strip() or None
+    if not api_key:
+        try:
+            api_key = websocket.query_params.get("api_key")
+        except Exception:  # pragma: no cover - defensive
+            api_key = None
+
+    # Validate through the shared auth service using a lightweight shim
+    # exposing the same .headers / .query_params surface it expects.
+    class _Req:
+        def __init__(self, hdrs, query):
+            self.headers = hdrs
+            self.query_params = query
+
+    try:
+        require_credentials(
+            _Req(dict(headers), {"api_key": api_key} if api_key else {})
+        )
+    except Exception:
+        await websocket.close(code=4401)
+        return
     await websocket.accept()
     global _ws_connection_count
     with _ws_count_lock:

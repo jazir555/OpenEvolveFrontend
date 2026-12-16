@@ -26,7 +26,8 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-__all__ = ["STUB", "ParameterChange", "ParameterSpec", "PARAMETER_SPECS", "ParameterSyncManager"]
+__all__ = ["STUB", "ParameterChange", "ParameterSpec", "PARAMETER_SPECS", "ParameterSyncManager",
+           "InMemoryTransport"]
 
 
 def _utcnow() -> datetime:
@@ -329,3 +330,97 @@ class ParameterSyncManager:
             "conflicts": len(self.conflicts),
             "last_full_sync": self.last_full_sync.isoformat() if self.last_full_sync else None,
         }
+
+    # -- conflict resolution / propagation / transport ----------------------
+    # In-memory by default; plug a transport for real backend delivery.
+    # No fake realtime: without a transport, delivery is local bookkeeping.
+
+    def detect_conflicts(self) -> List[str]:
+        """Recompute params where UI and BubbleLabs values disagree."""
+        found = [n for n in PARAMETER_SPECS
+                 if n in ui.session_state and n in self._to_bubblelabs
+                 and ui.session_state[n] != self._to_bubblelabs[n]]
+        self.conflicts = found
+        return list(found)
+
+    def resolve_conflicts(self, policy: str = "last_write_wins") -> Dict[str, Any]:
+        """Resolve detected conflicts.
+
+        Policies: ``last_write_wins`` (change_history order), ``ui_wins``,
+        ``bubblelabs_wins``. Unknown policies raise ``ValueError``.
+        """
+        if policy not in ("last_write_wins", "ui_wins", "bubblelabs_wins"):
+            raise ValueError(f"unknown conflict policy {policy!r}")
+        self.detect_conflicts()
+        resolved: Dict[str, Any] = {}
+        for name in list(self.conflicts):
+            if policy == "ui_wins":
+                winner = ui.session_state.get(name)
+                self._to_bubblelabs[name] = winner
+            elif policy == "bubblelabs_wins":
+                winner = self._to_bubblelabs.get(name)
+                ui.session_state[name] = winner
+            else:  # last_write_wins: latest change_history entry decides
+                winner = self._to_bubblelabs.get(name, ui.session_state.get(name))
+                for ch in reversed(self.change_history):
+                    if ch.name == name:
+                        winner = ch.new_value
+                        break
+                ui.session_state[name] = winner
+                self._to_bubblelabs[name] = winner
+            self._record_parameter_change(name, None, winner, f"resolve:{policy}")
+            resolved[name] = winner
+        self.conflicts = []
+        self.last_full_sync = _utcnow()
+        return {"policy": policy, "resolved": resolved}
+
+    def subscribe(self, callback) -> None:
+        """Register a change-propagation listener (called per ParameterChange)."""
+        if not hasattr(self, "_subscribers"):
+            self._subscribers: List[Any] = []
+        self._subscribers.append(callback)
+
+    def _notify(self, change: ParameterChange) -> None:
+        for cb in getattr(self, "_subscribers", []):
+            try:
+                cb(change)
+            except Exception:
+                logger.exception("subscriber failed for %s", change.name)
+
+    def set_transport(self, transport: Optional[Any]) -> None:
+        """Plug a transport exposing ``deliver(name, value)``; None = in-memory."""
+        self._transport = transport
+
+    def propagate(self, name: str, value: Any, source: str = "ui") -> Dict[str, Any]:
+        """Validate, write through to both sides, deliver via transport, notify."""
+        if not self._validate_parameter(name, value):
+            raise ValueError(f"invalid value for {name!r}: {value!r}")
+        old = self._to_bubblelabs.get(name)
+        change = self._record_parameter_change(name, old, value, source)
+        self._to_bubblelabs[name] = value
+        if source == "ui":
+            ui.session_state[name] = value
+        else:
+            self._from_bubblelabs[name] = value
+            ui.session_state[name] = value
+        delivered = False
+        transport = getattr(self, "_transport", None)
+        if transport is not None:
+            if not hasattr(transport, "deliver"):
+                raise TypeError("transport must expose deliver(name, value)")
+            transport.deliver(name, value)
+            delivered = True
+        self._notify(change)
+        self._synced_count += 1
+        return {"name": name, "value": value, "delivered": delivered,
+                "transport": type(transport).__name__ if transport else "in_memory"}
+
+
+class InMemoryTransport:
+    """Test/embedded transport: records deliveries in a list."""
+
+    def __init__(self) -> None:
+        self.deliveries: List[Tuple[str, Any]] = []
+
+    def deliver(self, name: str, value: Any) -> None:
+        self.deliveries.append((name, value))

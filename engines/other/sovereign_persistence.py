@@ -869,3 +869,69 @@ class SovereignDatabase:
                 data['metadata'] = json.loads(data['metadata'])
                 plans.append(DecompositionPlan.from_dict(data))
             return plans
+
+    # ------------------------------------------------------------------ #
+    # Run snapshot resume API (Critical Gaps): restart-surviving save/load.
+    # ------------------------------------------------------------------ #
+    def _ensure_snapshots_table(self, cursor) -> None:
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS run_snapshots (
+                run_id TEXT PRIMARY KEY,
+                stage TEXT,
+                snapshot_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+        """)
+
+    def save_run_snapshot(
+        self, run_id: str, snapshot: Dict[str, Any], stage: str = ""
+    ) -> None:
+        """Persist a JSON-serializable sovereign run snapshot (restart-safe)."""
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            self._ensure_snapshots_table(cursor)
+            cursor.execute("""
+                INSERT INTO run_snapshots (run_id, stage, snapshot_json, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(run_id) DO UPDATE SET
+                    stage = excluded.stage,
+                    snapshot_json = excluded.snapshot_json,
+                    updated_at = excluded.updated_at
+            """, (run_id, stage, json.dumps(snapshot),
+                  datetime.now().isoformat()))
+
+    def load_run_snapshot(self, run_id: str) -> Optional[Dict[str, Any]]:
+        """Load a run snapshot; ``None`` when absent. Never raises."""
+        try:
+            with self.get_connection() as conn:
+                cursor = conn.cursor()
+                self._ensure_snapshots_table(cursor)
+                cursor.execute(
+                    "SELECT snapshot_json FROM run_snapshots WHERE run_id = ?",
+                    (run_id,),
+                )
+                row = cursor.fetchone()
+            if not row:
+                return None
+            return json.loads(row["snapshot_json"] if isinstance(row, dict)
+                              else row[0])
+        except Exception:
+            return None
+
+    def continue_run(self, run_id: str, stage: str = "") -> Optional[Dict[str, Any]]:
+        """Load a snapshot and mark it continued (restart simulation entry).
+
+        Returns the snapshot dict annotated with ``continued_from_stage``
+        and ``resumed_at``, re-persisted, or ``None`` when absent.
+        """
+        snap = self.load_run_snapshot(run_id)
+        if snap is None:
+            return None
+        try:
+            snap["continued_from_stage"] = stage or snap.get("stage", "")
+            snap["resumed_at"] = datetime.now().isoformat()
+            snap["resume_count"] = int(snap.get("resume_count", 0) or 0) + 1
+            self.save_run_snapshot(run_id, snap, stage or snap.get("stage", ""))
+        except Exception:
+            pass
+        return snap

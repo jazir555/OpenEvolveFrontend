@@ -13,7 +13,10 @@ from flask_cors import CORS
 from problem_analyzer import ProblemAnalyzer
 from decomposition_engine import DecompositionEngine
 from dependency_manager import DependencyManager
-from sovereign_team_coordination import TeamCoordinator
+try:
+    from integrations.sovereign.sovereign_team_coordination import TeamCoordinator
+except ImportError:
+    from sovereign_team_coordination import TeamCoordinator
 from sovereign_solution_orchestration import SolutionOrchestrator
 from sovereign_gauntlets import GauntletSystem
 from sovereign_data_models import (
@@ -23,9 +26,10 @@ from sovereign_data_models import (
     generate_id
 )
 from sovereign_persistence import SovereignDatabase
-from sovereign_reliability import get_error_handler, get_health_monitor
-
-
+try:
+    from integrations.sovereign.sovereign_reliability import get_error_handler, get_health_monitor
+except ImportError:
+    from sovereign_reliability import get_error_handler, get_health_monitor
 # Initialize Flask app
 app = Flask(__name__, template_folder='templates', static_folder='static')
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'sovereign-decomposition-key')

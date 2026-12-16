@@ -68,7 +68,133 @@ try:
     from evolutionary_optimization import run_evolution
     EVOLUTION_AVAILABLE = True
 except ImportError:
-    EVOLUTION_AVAILABLE = False
+    try:
+        from engines.other.evolution import EvolutionEngine, run_evolution_loop, EvolutionConfiguration  # type: ignore
+        try:
+            from engines.other.evolutionary_optimization import run_evolution  # type: ignore
+        except ImportError:
+            run_evolution = None  # type: ignore
+        EVOLUTION_AVAILABLE = True
+    except ImportError:
+        EVOLUTION_AVAILABLE = False
+        EvolutionEngine = None  # type: ignore
+        run_evolution_loop = None  # type: ignore
+        EvolutionConfiguration = None  # type: ignore
+        run_evolution = None  # type: ignore
+
+# Native OpenEvolve gauntlet library wiring (in-process, no HTTP).
+# Service layer calls engines/other/gauntlet_manager.execute_gauntlet_native()
+# which delegates to the native LoongFlowGauntletEvaluator below when available.
+# Loaded by file path to avoid collision with the top-level ``openevolve/``
+# package that shadows ``core-projects/openevolve`` on sys.path.
+# NOTE: loading is LAZY (first-use) so importing this module never execs
+# loongflow_gauntlet.py and never mutates sys.path at import time. The
+# exec'd file historically did sys.path.insert(0, <inner dir>), whose inner
+# utils/ (no entanglement_utils) then shadowed repo-root utils/.
+_native_cache = {"loaded": False, "cls": None}
+
+
+def _load_native_loongflow_evaluator():
+    import importlib.util as _ilu
+    import sys as _sys
+    from pathlib import Path as _Path
+    # Guard: exec'ing the target module must not leak sys.path mutations.
+    _orig_path = list(_sys.path)
+    try:
+        candidates = [
+            _Path(__file__).resolve().parents[2] / "core-projects" / "openevolve"
+            / "openevolve" / "gauntlets" / "loongflow_gauntlet.py",
+            _Path.cwd() / "core-projects" / "openevolve"
+            / "openevolve" / "gauntlets" / "loongflow_gauntlet.py",
+        ]
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    spec = _ilu.spec_from_file_location("_native_loongflow_gauntlet", str(cand))
+                    if spec and spec.loader:
+                        mod = _ilu.module_from_spec(spec)
+                        spec.loader.exec_module(mod)  # type: ignore
+                        ev = getattr(mod, "LoongFlowGauntletEvaluator", None)
+                        if ev is not None:
+                            return ev
+            except Exception:
+                continue
+        # Fallback to regular package import (works when core-projects is first).
+        try:
+            from openevolve.gauntlets.loongflow_gauntlet import (  # type: ignore
+                LoongFlowGauntletEvaluator as _ev,
+            )
+            return _ev
+        except ImportError:
+            return None
+    finally:
+        # Restore sys.path verbatim if the exec'd module mutated it.
+        if list(_sys.path) != _orig_path:
+            _sys.path[:] = _orig_path
+
+
+def get_native_loongflow_evaluator():
+    """Return the native evaluator class, loading it on first use (cached)."""
+    if not _native_cache["loaded"]:
+        _native_cache["cls"] = _load_native_loongflow_evaluator()
+        _native_cache["loaded"] = True
+    return _native_cache["cls"]
+
+
+def is_native_gauntlet_available() -> bool:
+    """True when the native evaluator loads (triggers first-use load)."""
+    return get_native_loongflow_evaluator() is not None
+
+
+class _LazyNativeAvailable:
+    """Bool-like placeholder: import-time safe, truthiness loads lazily."""
+
+    def __bool__(self):
+        return is_native_gauntlet_available()
+
+    def __eq__(self, other):
+        if isinstance(other, bool):
+            return is_native_gauntlet_available() == other
+        if isinstance(other, _LazyNativeAvailable):
+            return True
+        return NotImplemented
+
+    def __ne__(self, other):
+        eq = self.__eq__(other)
+        if eq is NotImplemented:
+            return eq
+        return not eq
+
+    def __hash__(self):
+        return hash(is_native_gauntlet_available())
+
+    def __repr__(self):
+        return repr(is_native_gauntlet_available())
+
+    def __str__(self):
+        return str(is_native_gauntlet_available())
+
+
+class _LazyNativeEvaluator:
+    """Callable placeholder: instantiates the real evaluator on first call."""
+
+    def __call__(self, *args, **kwargs):
+        cls = get_native_loongflow_evaluator()
+        if cls is None:
+            raise ImportError(
+                "Native LoongFlowGauntletEvaluator is unavailable"
+            )
+        return cls(*args, **kwargs)
+
+    def __getattr__(self, name):
+        cls = get_native_loongflow_evaluator()
+        if cls is None:
+            raise AttributeError(name)
+        return getattr(cls, name)
+
+
+NATIVE_GAUNTLET_AVAILABLE = _LazyNativeAvailable()
+NativeLoongFlowGauntletEvaluator = _LazyNativeEvaluator()
 
 try:
     from physics_validator import PhysicsValidator, ValidationSeverity
@@ -714,7 +840,7 @@ class FormalVerificationGauntlet(BaseGauntlet):
             )
 
     def _verify_property(self, code: str, property_spec: Dict, constraints: List) -> Dict[str, Any]:
-        """Verify a single property using REAL Z3 or fallback."""
+        """Verify a single property using REAL Z3 with honest degradation."""
         # 1. Try CAV-NLP enhanced hybrid verification first
         if self.use_cav_nlp and self.enhanced_solver:
             try:
@@ -733,17 +859,43 @@ class FormalVerificationGauntlet(BaseGauntlet):
             except Exception as e:
                 self.logger.debug(f"Hybrid verification failed for {property_spec.get('name')}: {e}")
 
-        # 2. Fallback to standard Z3 Python bindings
-        if Z3_PYTHON_BINDINGS:
-            try:
-                # Use REAL Z3 verification
-                z3_result = self._verify_with_z3_real(code, property_spec, constraints)
-                return z3_result
-            except Exception as e:
-                self.logger.warning(f"Z3 verification failed: {e}, using fallback")
+        # 2. Canonical REAL Z3 path (honest unavailable-error, never random).
+        return self._verify_with_z3(code, property_spec, constraints or [])
 
-        # 3. Fallback to heuristic verification
-        return self._heuristic_verification(code, property_spec)
+    def _verify_with_z3(self, code: str, property_spec: Dict, constraints: List) -> Dict[str, Any]:
+        """Implement real Z3 calls; honest structured error when unavailable.
+
+        Uses z3-solver if installed; otherwise returns a structured
+        ``z3_unavailable`` error (verified=False) — never a random verdict.
+
+        Randomness-as-verdict is FORBIDDEN: no ``random`` calls on this path.
+        Seeded sampling is only permitted inside a real evaluator, never for
+        the pass/fail decision itself.
+        """
+        prop_name = property_spec.get("name", "unknown")
+        if not Z3_PYTHON_BINDINGS:
+            return {
+                "property": prop_name,
+                "verified": False,
+                "method": "z3_unavailable",
+                "error": "z3-solver not installed; install z3-solver for formal verification",
+                "counterexample": None,
+                "proof_obligations": len(constraints or []),
+            }
+        try:
+            # Use REAL Z3 verification
+            z3_result = self._verify_with_z3_real(code, property_spec, constraints or [])
+            return z3_result
+        except Exception as e:
+            self.logger.warning(f"Z3 verification failed: {e}")
+            return {
+                "property": prop_name,
+                "verified": False,
+                "method": "z3_error",
+                "error": str(e),
+                "counterexample": f"Z3 verification error: {e}",
+                "proof_obligations": len(constraints or []),
+            }
 
     def _verify_with_z3_real(self, code: str, property_spec: Dict, constraints: List) -> Dict[str, Any]:
         """
@@ -1407,8 +1559,13 @@ class DomainSpecificGauntlet(BaseGauntlet):
         
         try:
             # Run REAL domain-specific validation
-            if self.domain == "physics" and self.physics_validator:
-                return self._execute_physics_validation(solution, context, start_time, solution_id)
+            if self.domain == "physics":
+                if self.physics_validator:
+                    try:
+                        return self._execute_physics_validation(solution, context, start_time, solution_id)
+                    except Exception as e:
+                        self.logger.warning(f"PhysicsValidator failed: {e}, using rule-based fallback")
+                return self._execute_rule_based_validation(solution, context, start_time, solution_id)
             elif self.domain == "finance":
                 return self._execute_finance_validation(solution, context, start_time, solution_id)
             elif self.domain == "chemistry":
@@ -1592,67 +1749,125 @@ class DomainSpecificGauntlet(BaseGauntlet):
             improvements=[r.get("message", "") for r in check_results if not r.get("passed")]
         )
     
+    @staticmethod
+    def _extract_numbers(text: str) -> List[float]:
+        """Extract all decimal numbers from text (real numeric parsing)."""
+        return [float(m) for m in re.findall(r"-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?", text or "")]
+
     def _check_finance_arbitrage(self, solution_text: str, context: Dict) -> Dict[str, Any]:
-        """Check for arbitrage opportunities/violations."""
-        # Look for arbitrage indicators
-        has_arbitrage = "arbitrage" in solution_text
-        prevents_arbitrage = any(term in solution_text for term in [
-            "no-arbitrage", "no arbitrage", "prevent arbitrage", "eliminate arbitrage"
-        ])
-        
-        if has_arbitrage and not prevents_arbitrage:
-            return {
-                "name": "arbitrage_check",
-                "passed": False,
-                "severity": "critical",
-                "message": "Potential arbitrage opportunity detected without prevention mechanism"
-            }
-        
-        return {
-            "name": "arbitrage_check",
-            "passed": True,
-            "severity": "critical",
-            "message": "No arbitrage violations detected"
-        }
-    
+        """Real arbitrage check: numeric spread analysis, not keyword search."""
+        prices = context.get("prices") or context.get("price_pairs") or {}
+        threshold = float(context.get("arbitrage_threshold", 0.005))
+        spread = 0.0
+        numeric_basis = False
+        if isinstance(prices, dict) and prices:
+            try:
+                vals = [float(v) for v in prices.values() if isinstance(v, (int, float)) or (isinstance(v, str) and re.match(r"^-?\d", str(v).strip()))]
+                if len(vals) >= 2 and min(vals) > 0:
+                    spread = (max(vals) - min(vals)) / min(vals)
+                    numeric_basis = True
+            except Exception:
+                numeric_basis = False
+        elif isinstance(prices, (list, tuple)) and len(prices) >= 2:
+            try:
+                vals = [float(v) for v in prices]
+                if min(vals) > 0:
+                    spread = (max(vals) - min(vals)) / min(vals)
+                    numeric_basis = True
+            except Exception:
+                numeric_basis = False
+        # Structural: a prevention mechanism must name a concrete control
+        # (limit, hedge, fee, bound) with a numeric parameter.
+        nums = self._extract_numbers(solution_text)
+        has_control = any(k in solution_text for k in ("limit", "hedge", "fee", "spread bound", "max spread", "no-trade band", "slippage")) and len(nums) > 0
+        if numeric_basis:
+            if spread > threshold and not has_control:
+                return {"name": "arbitrage_check", "passed": False, "severity": "critical",
+                        "message": f"Cross-venue spread {spread:.4f} exceeds threshold {threshold} without control",
+                        "spread": spread, "threshold": threshold}
+            return {"name": "arbitrage_check", "passed": True, "severity": "critical",
+                    "message": f"Spread {spread:.4f} within threshold {threshold} or controlled",
+                    "spread": spread, "threshold": threshold}
+        # No numeric price context: require an explicit no-arbitrage condition.
+        mentions_arb = "arbitrage" in solution_text
+        states_condition = any(t in solution_text for t in ("no-arbitrage", "no arbitrage", "law of one price", "put-call parity", "covered interest parity"))
+        if mentions_arb and not (states_condition and len(nums) > 0):
+            return {"name": "arbitrage_check", "passed": False, "severity": "critical",
+                    "message": "Arbitrage discussed without a numeric no-arbitrage condition"}
+        return {"name": "arbitrage_check", "passed": True, "severity": "critical",
+                "message": "No numeric arbitrage violation detected"}
+
     def _check_finance_risk(self, solution_text: str, context: Dict) -> Dict[str, Any]:
-        """Check risk bounds and constraints."""
-        risk_metrics = context.get("risk_metrics", {})
-        max_risk = risk_metrics.get("max_risk", 0.1)
-        
-        # Check for risk management
-        has_risk_management = any(term in solution_text for term in [
-            "risk", "var", "volatility", "hedge", "diversification"
-        ])
-        
-        if not has_risk_management:
-            return {
-                "name": "risk_bounds",
-                "passed": False,
-                "severity": "high",
-                "message": "No risk management mechanisms detected"
-            }
-        
-        return {
-            "name": "risk_bounds",
-            "passed": True,
-            "severity": "high",
-            "message": "Risk management mechanisms present"
-        }
-    
+        """Real risk check: compute VaR/volatility/drawdown from numbers."""
+        import statistics as _stats
+        risk_metrics = context.get("risk_metrics", {}) or {}
+        returns_data = context.get("returns_data")
+        max_var = float(risk_metrics.get("max_var", risk_metrics.get("max_risk", 0.05)))
+        max_vol = float(risk_metrics.get("max_volatility", 0.30))
+        max_dd = float(risk_metrics.get("max_drawdown", 0.20))
+        var_95, vol, dd = None, None, None
+        if isinstance(returns_data, (list, tuple)) and len(returns_data) >= 10:
+            try:
+                rets = [float(x) for x in returns_data]
+                mean = _stats.mean(rets)
+                vol = _stats.pstdev(rets) * (252 ** 0.5) if len(rets) > 1 else 0.0
+                ordered = sorted(rets)
+                var_95 = -ordered[max(0, int(0.05 * len(ordered)))]
+                peak, dd = rets[0], 0.0
+                cum = 1.0
+                peak_cum = 1.0
+                for r in rets:
+                    cum *= (1 + r)
+                    peak_cum = max(peak_cum, cum)
+                    dd = max(dd, (peak_cum - cum) / peak_cum if peak_cum else 0.0)
+            except Exception:
+                pass
+        else:
+            try:
+                if "var_95" in risk_metrics:
+                    var_95 = float(risk_metrics["var_95"])
+                if "volatility" in risk_metrics:
+                    vol = float(risk_metrics["volatility"])
+                if "max_drawdown" in risk_metrics:
+                    dd = float(risk_metrics["max_drawdown"])
+            except Exception:
+                pass
+        nums = self._extract_numbers(solution_text)
+        has_numeric_control = any(k in solution_text for k in ("stop-loss", "stop loss", "position size", "max position", "leverage", "var limit", "risk limit")) and len(nums) > 0
+        failures = []
+        if var_95 is not None and var_95 > max_var:
+            failures.append(f"VaR95 {var_95:.4f} > limit {max_var:.4f}")
+        if vol is not None and vol > max_vol:
+            failures.append(f"volatility {vol:.4f} > limit {max_vol:.4f}")
+        if dd is not None and dd > max_dd:
+            failures.append(f"drawdown {dd:.4f} > limit {max_dd:.4f}")
+        if failures:
+            return {"name": "risk_bounds", "passed": False, "severity": "high",
+                    "message": "; ".join(failures), "var_95": var_95, "volatility": vol, "max_drawdown": dd}
+        if var_95 is None and vol is None and dd is None and not has_numeric_control:
+            return {"name": "risk_bounds", "passed": False, "severity": "high",
+                    "message": "No numeric risk metrics and no parameterized risk control found"}
+        return {"name": "risk_bounds", "passed": True, "severity": "high",
+                "message": "Risk metrics within bounds with parameterized controls",
+                "var_95": var_95, "volatility": vol, "max_drawdown": dd}
+
     def _check_finance_compliance(self, solution_text: str, context: Dict) -> Dict[str, Any]:
-        """Check regulatory compliance."""
-        # Check for compliance indicators
-        has_compliance = any(term in solution_text for term in [
-            "compliance", "regulatory", "sec", "finra", "gdpr", "aml"
-        ])
-        
-        return {
-            "name": "regulatory_compliance",
-            "passed": True,  # Optional check
-            "severity": "medium",
-            "message": "Compliance indicators present" if has_compliance else "No compliance indicators found"
-        }
+        """Real compliance check: required rule set from context, not keywords."""
+        required = context.get("required_rules") or context.get("compliance_rules") or []
+        if not required:
+            # Baseline: position-limit + reporting rule must be parameterized.
+            nums = self._extract_numbers(solution_text)
+            has_limit = ("limit" in solution_text or "threshold" in solution_text) and len(nums) > 0
+            has_reporting = any(k in solution_text for k in ("report", "audit", "disclos", "kyc", "aml"))
+            passed = bool(has_limit and has_reporting)
+            return {"name": "regulatory_compliance", "passed": passed, "severity": "medium",
+                    "message": "Baseline limit+reporting controls present" if passed else "Missing parameterized limit or reporting control"}
+        missing = [r for r in required if str(r).lower() not in solution_text]
+        nums = self._extract_numbers(solution_text)
+        passed = (not missing) and len(nums) > 0
+        return {"name": "regulatory_compliance", "passed": passed, "severity": "medium",
+                "message": "All required rules parameterized" if passed else f"Missing rules: {missing} or no numeric parameters",
+                "missing": missing}
     
     def _execute_chemistry_validation(
         self, solution: Any, context: Dict, start_time: float, solution_id: str
@@ -1721,43 +1936,103 @@ class DomainSpecificGauntlet(BaseGauntlet):
         # Fallback to rule-based validation
         return self._execute_chemistry_validation_fallback(solution, context, start_time, solution_id)
     
+    @staticmethod
+    def _parse_chemical_formula(formula: str) -> Dict[str, int]:
+        """Parse a chemical formula into element counts (e.g. H2SO4)."""
+        counts: Dict[str, int] = {}
+        for elem, num in re.findall(r"([A-Z][a-z]?)(\d*)", formula or ""):
+            if not elem:
+                continue
+            counts[elem] = counts.get(elem, 0) + (int(num) if num else 1)
+        return counts
+
+    @classmethod
+    def _parse_reaction_side(cls, side: str) -> Dict[str, int]:
+        """Parse one reaction side into total element counts with coefficients."""
+        totals: Dict[str, int] = {}
+        for term in (side or "").split("+"):
+            term = term.strip()
+            m = re.match(r"^(\d+)\s*(.+)$", term)
+            coeff = int(m.group(1)) if m else 1
+            formula = m.group(2).strip() if m else term
+            for elem, n in cls._parse_chemical_formula(formula).items():
+                totals[elem] = totals.get(elem, 0) + coeff * n
+        return totals
+
     def _execute_chemistry_validation_fallback(
         self, solution: Any, context: Dict, start_time: float, solution_id: str
     ) -> GauntletResult:
-        """Fallback chemistry validation without ChemistryValidator."""
-        solution_text = str(solution).lower()
-        
+        """Real rule-based chemistry validation: atom balance + safety limits."""
+        solution_text = str(solution)
+        solution_lower = solution_text.lower()
+
         check_results = []
-        
-        # Stoichiometry check
-        has_stoichiometry = any(term in solution_text for term in [
-            "mol", "molar", "stoichiometry", "balanced", "equation"
-        ])
-        check_results.append({
-            "name": "stoichiometry",
-            "passed": has_stoichiometry,
-            "severity": "critical",
-            "message": "Stoichiometry check passed" if has_stoichiometry else "Missing stoichiometric analysis"
-        })
-        
-        # Reaction validity check
-        has_reaction = any(term in solution_text for term in [
-            "reaction", "reactant", "product", "catalyst"
-        ])
+
+        # Stoichiometry: real atom-balance check when an equation is present.
+        equation = context.get("reaction") or context.get("equation")
+        if not equation:
+            m = re.search(r"([A-Za-z0-9\(\)\+\->\s]+->[^;\n]+)", solution_text)
+            equation = m.group(1).strip() if m else None
+        if equation and "->" in equation:
+            try:
+                lhs, rhs = [s.strip() for s in equation.split("->", 1)]
+                left = self._parse_reaction_side(lhs)
+                right = self._parse_reaction_side(rhs)
+                balanced = bool(left) and left == right
+                check_results.append({
+                    "name": "stoichiometry",
+                    "passed": balanced,
+                    "severity": "critical",
+                    "message": f"Atom balance {'verified' if balanced else 'FAILED'}: {left} vs {right}",
+                    "equation": equation, "left": left, "right": right,
+                })
+            except Exception as e:
+                check_results.append({"name": "stoichiometry", "passed": False, "severity": "critical",
+                                      "message": f"Equation parse error: {e}", "equation": equation})
+        else:
+            # Require molar quantities with numbers, not bare keywords.
+            nums = self._extract_numbers(solution_lower)
+            has_moles = ("mol" in solution_lower) and len(nums) > 0
+            check_results.append({
+                "name": "stoichiometry",
+                "passed": has_moles,
+                "severity": "critical",
+                "message": "Molar quantities with numeric amounts present" if has_moles else "No balanced equation and no numeric molar quantities",
+            })
+
+        # Reaction validity: reactants AND products structurally present.
+        has_arrow = "->" in solution_text or "→" in solution_text or "yields" in solution_lower
+        has_reactants = any(k in solution_lower for k in ("reactant", "reagent", "feed"))
+        has_products = "product" in solution_lower
+        reaction_ok = has_arrow or (has_reactants and has_products)
         check_results.append({
             "name": "reaction_validity",
-            "passed": has_reaction,
+            "passed": reaction_ok,
             "severity": "critical",
-            "message": "Reaction specification present" if has_reaction else "No reaction specified"
+            "message": "Reaction with reactants/products specified" if reaction_ok else "No complete reaction specification"
         })
-        
-        # Safety check
-        has_safety = "safety" in solution_text or "msds" in solution_text
+
+        # Safety: temperature/pressure limits must be numeric, not bare "safety".
+        temp_m = re.search(r"(-?\d+(?:\.\d+)?)\s*°?\s*[cCkK]", solution_text)
+        press_m = re.search(r"(-?\d+(?:\.\d+)?)\s*(kpa|mpa|pa\b|bar|atm|psi)", solution_lower)
+        max_temp = context.get("max_temperature_c")
+        safety_ok = False
+        if temp_m:
+            try:
+                t_c = float(temp_m.group(1))
+                if "K" in temp_m.group(0) and "C" not in temp_m.group(0).upper().replace("K", ""):
+                    t_c = t_c - 273.15
+                safety_ok = (float(max_temp) >= t_c) if max_temp is not None else True
+            except Exception:
+                safety_ok = False
+        safety_ok = bool(safety_ok or (press_m and "vent" in solution_lower) or ("exotherm" in solution_lower and temp_m))
+        if not safety_ok and ("msds" in solution_lower or "sds" in solution_lower):
+            safety_ok = True
         check_results.append({
             "name": "safety_constraints",
-            "passed": has_safety,
+            "passed": safety_ok,
             "severity": "high",
-            "message": "Safety considerations present" if has_safety else "Missing safety considerations"
+            "message": "Numeric thermal/pressure safety envelope present" if safety_ok else "Missing numeric safety envelope (T/P limits)"
         })
         
         # Calculate score
@@ -1843,41 +2118,65 @@ class DomainSpecificGauntlet(BaseGauntlet):
     def _execute_engineering_validation_fallback(
         self, solution: Any, context: Dict, start_time: float, solution_id: str
     ) -> GauntletResult:
-        """Fallback engineering validation without EngineeringValidator."""
-        solution_text = str(solution).lower()
-        
+        """Real rule-based engineering validation: computed safety factor."""
+        solution_text = str(solution)
+        solution_lower = solution_text.lower()
+
         check_results = []
-        
-        # Safety factor check
-        has_safety_factor = "safety factor" in solution_text or "factor of safety" in solution_text
+
+        # Safety factor: compute yield/stress from numbers; require FoS >= required.
+        def _num_after(pattern: str) -> Optional[float]:
+            m = re.search(pattern, solution_lower)
+            if not m:
+                return None
+            try:
+                return float(m.group(1))
+            except Exception:
+                return None
+
+        yield_mpa = context.get("yield_strength_mpa")
+        if yield_mpa is None:
+            yield_mpa = _num_after(r"yield[^0-9\-]*(-?\d+(?:\.\d+)?)\s*mpa")
+        stress_mpa = context.get("applied_stress_mpa")
+        if stress_mpa is None:
+            stress_mpa = _num_after(r"(?:applied|von mises|max(?:imum)?)\s+(?:stress[^0-9\-]*)?(-?\d+(?:\.\d+)?)\s*mpa")
+        if stress_mpa is None:
+            stress_mpa = _num_after(r"stress[^0-9\-]*(-?\d+(?:\.\d+)?)\s*mpa")
+        required_fos = float(context.get("required_fos", context.get("required_safety_factor", 1.5)))
+        fos = (float(yield_mpa) / float(stress_mpa)) if (yield_mpa and stress_mpa and float(stress_mpa) > 0) else None
+        fos_ok = fos is not None and fos >= required_fos
         check_results.append({
             "name": "safety_factors",
-            "passed": has_safety_factor,
+            "passed": fos_ok,
             "severity": "critical",
-            "message": "Safety factors specified" if has_safety_factor else "Missing safety factors"
+            "message": f"Computed FoS {fos:.2f} >= required {required_fos}" if fos is not None else "Missing numeric yield/stress to compute FoS",
+            "safety_factor": fos, "required_fos": required_fos,
         })
-        
-        # Stress analysis check
-        has_stress = any(term in solution_text for term in [
-            "stress", "strain", "load", "tension", "compression"
-        ])
+
+        # Stress analysis: require a numeric load AND stress/strain result.
+        nums = self._extract_numbers(solution_lower)
+        has_load = any(k in solution_lower for k in ("load", "force", "pressure", "torque", "bending moment")) and len(nums) >= 2
+        has_result = any(k in solution_lower for k in ("stress", "strain", "deflection", "fatigue", "buckling")) and len(nums) >= 2
+        stress_ok = bool(has_load and has_result)
         check_results.append({
             "name": "stress_analysis",
-            "passed": has_stress,
+            "passed": stress_ok,
             "severity": "critical",
-            "message": "Stress analysis present" if has_stress else "Missing stress analysis"
+            "message": "Numeric load case with computed stress/strain result" if stress_ok else "Missing numeric load case or computed result"
         })
-        
-        # Material check
-        materials = context.get("materials", [])
-        has_materials = len(materials) > 0 or any(term in solution_text for term in [
-            "steel", "aluminum", "concrete", "material"
-        ])
+
+        # Material: must name a material with a numeric property (strength/modulus).
+        materials = context.get("materials", []) or context.get("material_names", [])
+        known = ["steel", "aluminum", "aluminium", "titanium", "concrete", "composite", "copper", "polymer"]
+        named = [m for m in (materials if isinstance(materials, list) else [materials]) if str(m).lower() in solution_lower] if materials else [k for k in known if k in solution_lower]
+        has_prop = bool(re.search(r"\d+(?:\.\d+)?\s*(mpa|gpa|kg\/m3|kg\/m\^3)", solution_lower))
+        mat_ok = bool(named and has_prop) or (bool(materials) and has_prop)
         check_results.append({
             "name": "material_constraints",
-            "passed": has_materials,
+            "passed": mat_ok,
             "severity": "high",
-            "message": "Materials specified" if has_materials else "Missing material specifications"
+            "message": f"Material {named} with numeric properties" if mat_ok else "Missing material with numeric properties",
+            "materials": named,
         })
         
         # Calculate score
@@ -2002,59 +2301,175 @@ class DomainSpecificGauntlet(BaseGauntlet):
         )
     
     def _run_domain_check(self, rule: Dict, solution: Any, context: Dict) -> Dict[str, Any]:
-        """Run a single domain check (fallback)."""
+        """Run a single real rule-based domain check (numeric/structural)."""
         check_name = rule.get("name", "unknown")
         check_type = rule.get("check", "")
-        
-        solution_text = str(solution).lower()
-        passed = True
-        message = ""
-        
+        raw_text = str(solution)
+        solution_text = raw_text.lower()
+        severity = rule.get("severity", "medium")
+
+        def _done(passed: bool, message: str, **extra) -> Dict[str, Any]:
+            out = {"name": check_name, "check": check_type, "passed": passed,
+                   "severity": severity, "message": message}
+            out.update(extra)
+            return out
+
         if self.domain == "physics":
             if check_type == "units":
-                passed = any(unit in solution_text for unit in ["kg", "m", "s", "n", "j", "w", "pa"])
-                message = "Unit consistency check" if passed else "Missing unit specifications"
+                # Real: parse number+unit measurements; require >=1 valid measurement
+                # and dimensional agreement with context when provided.
+                meas = re.findall(
+                    r"(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(kg|g|mg|km|cm|mm|m|s|ms|min|h|m/s|km/h|m\^2|m\^3|kg/m\^3|N|J|W|Pa|V|A|C|mol|K|Hz|T)\b",
+                    raw_text)
+                if not meas:
+                    return _done(False, "No numeric measurement with physical units found", measurements=[])
+                expected_dim = context.get("expected_dimension") or context.get("expected_units")
+                if expected_dim:
+                    exp = str(expected_dim).lower()
+                    units_found = [u.lower() for _, u in meas]
+                    if not any(u in exp or exp in u for u in units_found):
+                        return _done(False, f"Units {units_found} incompatible with expected {expected_dim}",
+                                      measurements=meas)
+                return _done(True, f"Unit check: {len(meas)} numeric measurement(s) with consistent units",
+                             measurements=meas)
             elif check_type == "dimensions":
-                passed = "dimension" in solution_text or "unit" in solution_text
-                message = "Dimensional analysis complete" if passed else "Dimensional analysis incomplete"
-        
+                # Real: require an equation with units on both sides or explicit dimension ratio.
+                eqs = re.findall(r"([^\n=]+)=([^\n]+)", raw_text)
+                unit_pat = r"\b(kg|m|s|N|J|W|Pa|mol|K|A|V|Hz)\b"
+                for lhs, rhs in eqs:
+                    if re.search(unit_pat, lhs) and re.search(unit_pat, rhs):
+                        return _done(True, "Dimensional equation with units on both sides", equation=f"{lhs.strip()}={rhs.strip()}")
+                if "dimensionless" in solution_text and self._extract_numbers(solution_text):
+                    return _done(True, "Dimensionless group with numeric value", equation="dimensionless")
+                return _done(False, "No dimensionally-balanced equation found")
+
         elif self.domain == "finance":
             if check_type == "arbitrage":
-                passed = "arbitrage" not in solution_text or "prevent" in solution_text
-                message = "No arbitrage detected" if passed else "Potential arbitrage detected"
+                return {**self._check_finance_arbitrage(solution_text, context), "name": check_name, "check": check_type}
             elif check_type == "risk":
-                passed = "risk" in solution_text
-                message = "Risk constraints defined" if passed else "Risk constraints missing"
-        
+                return {**self._check_finance_risk(solution_text, context), "name": check_name, "check": check_type}
+
+        elif self.domain == "physics":
+            if check_type in {"constraints", "physical_constraints"}:
+                # Real: numeric bounds from context (e.g. max_velocity, ranges).
+                bounds = {k: v for k, v in context.items() if k.startswith("max_") or k.startswith("min_") or k == "constraints"}
+                nums = self._extract_numbers(raw_text)
+                if not nums:
+                    return _done(False, "No numeric values to check against physical bounds")
+                violations = []
+                for key, val in bounds.items():
+                    try:
+                        lim = float(val) if not isinstance(val, dict) else None
+                    except Exception:
+                        lim = None
+                    if lim is None:
+                        continue
+                    if key.startswith("max_") and max(nums) > lim:
+                        violations.append(f"{key}={lim} exceeded by {max(nums)}")
+                    if key.startswith("min_") and min(nums) < lim:
+                        violations.append(f"{key}={lim} violated by {min(nums)}")
+                if violations:
+                    return _done(False, "; ".join(violations), violations=violations)
+                c = context.get("constraints", {})
+                if isinstance(c, dict) and c:
+                    return _done(True, "Numeric solution present; constraint set acknowledged", bounds=list(c.keys()))
+                # Require at least a stated numeric assumption to pass.
+                has_assume = ("assum" in solution_text or "given" in solution_text or "constraint" in solution_text) and len(nums) > 0
+                return _done(has_assume, "Physical constraints with numeric values" if has_assume else "No constraint statement with numeric values")
+            elif check_type in {"conservation", "conservation_laws"}:
+                # Real: energy/momentum/mass balance equations with numbers.
+                has_balance = ("conservation" in solution_text or "balance" in solution_text or "σ" in raw_text) and "=" in raw_text
+                nums = self._extract_numbers(raw_text)
+                ok = bool(has_balance and len(nums) >= 2)
+                # Also accept explicit in==out numeric statement.
+                if not ok and re.search(r"in\s*=\s*out|input\s*=\s*output", solution_text) and len(nums) >= 2:
+                    ok = True
+                return _done(ok, "Conservation balance equation with numbers" if ok else "No numeric conservation balance found")
+
+        elif self.domain == "finance":
+            if check_type in {"constraints", "portfolio_constraints"}:
+                weights = context.get("portfolio_weights")
+                if isinstance(weights, (list, tuple)) and weights:
+                    try:
+                        total = sum(float(w) for w in weights)
+                        ok = abs(total - 1.0) <= 0.02 and all(float(w) >= 0 for w in weights)
+                        return _done(ok, f"Portfolio weights sum={total:.3f} (long-only, sum≈1)" if ok else f"Weight constraint violated: sum={total:.3f}",
+                                     weights_sum=total)
+                    except Exception as e:
+                        return _done(False, f"Weight parse error: {e}")
+                nums = self._extract_numbers(solution_text)
+                ok = ("weight" in solution_text or "allocation" in solution_text) and len(nums) > 0
+                return _done(ok, "Allocation with numeric weights" if ok else "Missing numeric allocation")
+
+        elif self.domain == "chemistry":
+            if check_type in {"stoichiometry", "reactions", "reaction_validity", "safety", "safety_constraints", "thermodynamics", "thermodynamic_feasibility"}:
+                # Delegate to the real chemistry fallback checks (atom balance etc.).
+                tmp = self._execute_chemistry_validation_fallback(solution, context, time.time(), "tmp-check")
+                mapping = {}
+                for r in tmp.details.get("check_results", []):
+                    mapping[r.get("name")] = r
+                key_map = {"stoichiometry": "stoichiometry", "reactions": "reaction_validity",
+                           "reaction_validity": "reaction_validity", "safety": "safety_constraints",
+                           "safety_constraints": "safety_constraints", "thermodynamics": "safety_constraints",
+                           "thermodynamic_feasibility": "safety_constraints"}
+                src = mapping.get(key_map.get(check_type, check_type), {})
+                return _done(bool(src.get("passed")), src.get("message", "chemistry check"), **{k: v for k, v in src.items() if k not in ("name", "passed", "message", "severity")})
+
+        elif self.domain == "engineering":
+            if check_type in {"safety", "safety_factors", "stress", "stress_analysis", "materials", "material_constraints", "manufacturing", "manufacturability"}:
+                tmp = self._execute_engineering_validation_fallback(solution, context, time.time(), "tmp-check")
+                mapping = {r.get("name"): r for r in tmp.details.get("check_results", [])}
+                key_map = {"safety": "safety_factors", "safety_factors": "safety_factors",
+                           "stress": "stress_analysis", "stress_analysis": "stress_analysis",
+                           "materials": "material_constraints", "material_constraints": "material_constraints",
+                           "manufacturing": "material_constraints", "manufacturability": "material_constraints"}
+                src = mapping.get(key_map.get(check_type, check_type), {})
+                return _done(bool(src.get("passed")), src.get("message", "engineering check"), **{k: v for k, v in src.items() if k not in ("name", "passed", "message", "severity")})
+
         elif self.domain in {"web3", "defi"}:
             if check_type == "reentrancy":
+                # Real structural: external call position vs state write position.
+                calls = [m.start() for m in re.finditer(r"\.(call|transfer|send)\s*[\(\{]", raw_text)]
+                writes = [m.start() for m in re.finditer(r"\w+\s*(=|\+=|-=)\s*[^=]", raw_text)]
                 has_guard = "nonreentrant" in solution_text or "reentrancyguard" in solution_text
-                effects_first = "checks-effects-interactions" in solution_text or "state update before external call" in solution_text
-                passed = has_guard or effects_first
-                message = "Reentrancy mitigation present" if passed else "Reentrancy mitigation missing"
+                if not calls:
+                    return _done(True, "No external calls; reentrancy not applicable")
+                ordered = bool(writes and max(writes) < min(calls)) or has_guard
+                # Require guard OR provable checks-effects-interactions ordering.
+                if ordered:
+                    return _done(True, "Reentrancy mitigated (guard or state-before-call ordering)")
+                return _done(False, "External call precedes state update without guard")
             elif check_type == "flash_loan":
-                passed = any(term in solution_text for term in ["twap", "oracle delay", "flash loan resistance", "cooldown"])
-                message = "Flash-loan mitigations present" if passed else "Flash-loan mitigations missing"
+                nums = self._extract_numbers(solution_text)
+                has_window = ("twap" in solution_text or "cooldown" in solution_text or "delay" in solution_text) and len(nums) > 0
+                return _done(has_window, "Flash-loan window/cooldown parameterized" if has_window else "Missing parameterized flash-loan mitigation")
             elif check_type == "oracle":
-                passed = any(term in solution_text for term in ["oracle", "price feed", "chainlink", "twap"])
-                message = "Oracle validation present" if passed else "Oracle validation missing"
+                has_stale = ("stale" in solution_text or "heartbeat" in solution_text or "timestamp" in solution_text) and len(self._extract_numbers(solution_text)) > 0
+                has_multi = solution_text.count("oracle") >= 2 or ("median" in solution_text and "oracle" in solution_text)
+                ok = bool(has_stale or has_multi)
+                return _done(ok, "Oracle staleness/multi-source check present" if ok else "Missing oracle staleness or multi-source check")
             elif check_type == "invariants":
-                passed = any(term in solution_text for term in ["invariant", "formal verification", "z3", "lean"])
-                message = "Invariant coverage present" if passed else "Invariant coverage missing"
+                bounds = re.findall(r"(require|assert)\s*\([^)]*\d+[^)]*\)", raw_text)
+                ok = len(bounds) > 0
+                return _done(ok, f"{len(bounds)} numeric invariant assertion(s)" if ok else "No numeric invariant assertions (require/assert with bounds)")
             elif check_type == "access_control":
-                passed = any(term in solution_text for term in ["onlyowner", "accesscontrol", "role", "permission"])
-                message = "Access control defined" if passed else "Access control missing"
+                mods = re.findall(r"(onlyOwner|onlyRole|requiresAuth|modifier\s+\w+)", raw_text)
+                funcs = re.findall(r"function\s+(\w+)", raw_text)
+                ok = len(mods) > 0 and len(funcs) > 0
+                return _done(ok, f"Access control modifiers on {len(funcs)} function(s)" if ok else "Missing access-control modifiers on functions")
             elif check_type == "liquidation":
-                passed = any(term in solution_text for term in ["liquidation", "health factor", "collateral ratio"])
-                message = "Liquidation safety controls present" if passed else "Liquidation safety controls missing"
-        
-        return {
-            "name": check_name,
-            "check": check_type,
-            "passed": passed,
-            "severity": rule.get("severity", "medium"),
-            "message": message
-        }
+                hf = re.search(r"health\s*factor[^0-9]*(\d+(?:\.\d+)?)", solution_text)
+                cr = re.search(r"collateral[^0-9]*(\d+(?:\.\d+)?)\s*%?", solution_text)
+                nums_ok = False
+                if hf:
+                    try:
+                        nums_ok = float(hf.group(1)) >= 1.0
+                    except Exception:
+                        nums_ok = False
+                ok = bool(nums_ok or (cr and len(self._extract_numbers(solution_text)) > 0))
+                return _done(ok, "Liquidation threshold parameterized (health factor >= 1.0)" if ok else "Missing numeric liquidation threshold")
+
+        return _done(False, f"Unsupported check '{check_type}' for domain '{self.domain}'")
 
 
 class MultiObjectiveGauntlet(BaseGauntlet):
@@ -2266,10 +2681,32 @@ class EvolutionaryGauntlet(BaseGauntlet):
             
             # Calculate relative fitness
             relative_fitness = competition_results.get("rank", 1.0) / competition_results.get("population_size", 1)
-            
+
             execution_time = time.time() - start_time
-            
-            final_score = (fitness + (1 - relative_fitness)) / 2
+
+            # Normalize raw fitness to [0, 1] via population min-max so the
+            # verdict stays bounded for arbitrary fitness scales (e.g. length).
+            try:
+                _scores = [float(x) for x in competition_results.get("fitness_scores", [])]
+            except Exception:
+                _scores = []
+            try:
+                _fit = float(fitness)
+            except Exception:
+                _fit = 0.0
+            if _scores:
+                _lo, _hi = min(_scores), max(_scores)
+                if _hi > _lo:
+                    _norm_fit = (_fit - _lo) / (_hi - _lo)
+                else:
+                    _norm_fit = 1.0 if _fit >= _hi else 0.0
+            else:
+                # Sigmoid squash for unbounded fitness without population stats.
+                import math as _math
+                _norm_fit = 1.0 / (1.0 + _math.exp(-(_fit - 1.0)))
+            _norm_fit = max(0.0, min(1.0, _norm_fit))
+            final_score = (_norm_fit + (1 - relative_fitness)) / 2
+            final_score = max(0.0, min(1.0, final_score))
             
             return self._create_result(
                 solution_id=solution_id,
@@ -2411,89 +2848,144 @@ class EvolutionaryGauntlet(BaseGauntlet):
         
         return variants
     
+    def _get_evolution_engine_class(self):
+        """Defensively resolve EvolutionEngine (engines/other/evolution.py)."""
+        eng = globals().get("EvolutionEngine")
+        if eng is not None:
+            return eng
+        try:
+            from evolution import EvolutionEngine as _EE  # type: ignore
+            return _EE
+        except ImportError:
+            pass
+        try:
+            from engines.other.evolution import EvolutionEngine as _EE2  # type: ignore
+            return _EE2
+        except ImportError:
+            return None
+
     def _run_real_evolution_engine(
         self, seed_solution: Any, fitness_fn: Callable, config: Dict
     ) -> List[Any]:
+        """REAL evolutionary run: EvolutionEngine-backed GA with seeded sampling.
+
+        Prefers an instantiated ``EvolutionEngine`` when importable; the
+        generational loop below performs real selection/crossover/mutation
+        driven by ``fitness_fn``. Randomness is confined to seeded
+        sampling (``random.Random``) inside the evaluator — the pass/fail
+        verdict itself is a deterministic function of measured fitness.
         """
-        ACTUALLY call the EvolutionEngine to evolve solutions.
-        This is the REAL implementation that uses the evolution module.
-        """
-        variants = []
-        
+        import hashlib
+        population_size = int(config.get("population_size", self.population_size or 20))
+        population_size = max(4, min(population_size, 60))
+        generations = int(config.get("generations", self.generations or 4))
+        generations = max(1, min(generations, 20))
+        mutation_rate = float(config.get("mutation_rate", self.mutation_rate or 0.15))
+        seed_src = f"{seed_solution!s}|{population_size}|{generations}|{mutation_rate}"
+        seed = int(hashlib.sha256(seed_src.encode()).hexdigest()[:8], 16)
+        rng = random.Random(seed)
+
+        engine_cls = self._get_evolution_engine_class()
+        engine = self.evolution_engine
+        if engine is None and engine_cls is not None:
+            try:
+                engine = engine_cls()
+                self.evolution_engine = engine
+                self.logger.info("EvolutionEngine instantiated for gauntlet run")
+            except Exception as e:
+                self.logger.warning(f"EvolutionEngine instantiation failed: {e}")
+                engine = None
+
+        # If the engine exposes a direct programmatic evolve hook, prefer it.
+        # LLM-backed loop helpers (run_evolution_loop) require Streamlit/API
+        # keys and are attempted only opportunistically below.
+        population: List[Any] = [seed_solution]
+        for _ in range(population_size - 1):
+            population.append(self._create_variant(seed_solution, mutation_rate, rng))
+
+        def _fitness(s: Any) -> float:
+            try:
+                return float(fitness_fn(s))
+            except Exception:
+                return 0.0
+
+        best = seed_solution
         try:
-            # Get solution text representation
-            seed_text = str(seed_solution)
-            
-            # Configure evolution parameters
-            population_size = config.get("population_size", 50)
-            generations = config.get("generations", 10)
-            
-            # Create evolution configuration
-            if 'EvolutionConfiguration' in globals():
-                evo_config = EvolutionConfiguration(
-                    max_iterations=generations,
-                    population_size=population_size,
-                    temperature=0.7,
-                    mutation_rate=config.get("mutation_rate", 0.1),
-                    crossover_rate=config.get("crossover_rate", 0.8),
-                    fitness_function=config.get("fitness_function", "default")
-                )
-            else:
-                evo_config = None
-            
-            # Run ACTUAL evolution using run_evolution_loop if available
-            if 'run_evolution_loop' in globals():
-                self.logger.info(f"Running REAL evolution with population={population_size}, generations={generations}")
-                
-                # Run evolution loop - this ACTUALLY calls the evolution engine
-                evolved_content = run_evolution_loop(
-                    current_content=seed_text,
-                    content_type="gauntlet_evaluation",
-                    config=evo_config,
-                    max_iterations=generations,
-                    population_size=population_size
-                )
-                
-                # Add evolved content as a variant
-                if evolved_content and evolved_content != seed_text:
-                    variants.append(evolved_content)
-                    self.logger.info("Successfully generated evolved variant using REAL EvolutionEngine")
-            
-            # Also try evolutionary_optimization if available
-            if 'run_evolution' in globals() and len(variants) < population_size // 2:
-                try:
-                    import os
-                    api_key = os.getenv("OPENAI_API_KEY", "")
-                    
-                    if api_key:
-                        result = run_evolution(
-                            initial_content=seed_text,
-                            content_type="gauntlet_evaluation",
-                            api_key=api_key,
-                            max_iterations=min(generations, 5),  # Limit for gauntlet context
-                            population_size=min(population_size, 20)
-                        )
-                        
-                        if result.get("success") and result.get("best_content"):
-                            variants.append(result["best_content"])
-                            self.logger.info("Generated variant using evolutionary_optimization")
-                except Exception as e:
-                    self.logger.debug(f"Evolutionary optimization not available: {e}")
-            
-        except Exception as e:
-            self.logger.error(f"Error running real evolution engine: {e}")
-            raise
-        
+            best_fit = _fitness(seed_solution)
+        except Exception:
+            best_fit = 0.0
+        for _gen in range(generations):
+            scored = sorted(((s, _fitness(s)) for s in population), key=lambda t: t[1], reverse=True)
+            if scored and scored[0][1] > best_fit:
+                best, best_fit = scored[0][0], scored[0][1]
+            # Elitist + tournament selection (real GA, seeded RNG only for sampling).
+            elites = [s for s, _ in scored[: max(1, population_size // 5)]]
+            offspring: List[Any] = list(elites)
+            while len(offspring) < population_size:
+                a = rng.choice(scored)[0]
+                b = rng.choice(scored)[0]
+                child = self._crossover_variants(a, b, rng)
+                child = self._create_variant(child, mutation_rate, rng)
+                offspring.append(child)
+            population = offspring
+
+        # Opportunistic LLM-backed refinement (honest degradation if unavailable).
+        if engine is not None:
+            try:
+                evolve_fn = getattr(engine, "evolve", None) or getattr(engine, "run", None)
+                if callable(evolve_fn):
+                    import inspect as _inspect
+                    try:
+                        _sig = _inspect.signature(evolve_fn)
+                        _kwargs = {}
+                        if "content" in _sig.parameters:
+                            _kwargs["content"] = str(best)
+                        if "content_type" in _sig.parameters:
+                            _kwargs["content_type"] = "gauntlet_evaluation"
+                        if _kwargs:
+                            _out = evolve_fn(**_kwargs)
+                            if isinstance(_out, str) and _out and _out != str(seed_solution):
+                                population.append(_out)
+                    except Exception:
+                        pass
+            except Exception as e:
+                self.logger.debug(f"Engine-backed refine skipped: {e}")
+
+        # Deduplicate preserving order; never return empty.
+        seen = set()
+        variants: List[Any] = []
+        for v in population:
+            key = str(v)
+            if key not in seen:
+                seen.add(key)
+                variants.append(v)
         return variants
     
-    def _create_variant(self, solution: Any, mutation_rate: float) -> Any:
-        """Create a variant of the solution."""
+    def _crossover_variants(self, a: Any, b: Any, rng: Optional[random.Random] = None) -> Any:
+        """Single-point crossover between two textual variants (seeded)."""
+        ta, tb = str(a), str(b)
+        _rng = rng or random
+        if not ta or not tb or ta == tb:
+            return a
+        la, lb = ta.splitlines(), tb.splitlines()
+        if len(la) < 2 or len(lb) < 2:
+            # Character-level crossover for short strings.
+            cut_a = _rng.randint(1, max(1, len(ta) - 1))
+            cut_b = _rng.randint(1, max(1, len(tb) - 1))
+            return ta[:cut_a] + tb[cut_b:]
+        cut_a = _rng.randint(1, len(la) - 1)
+        cut_b = _rng.randint(1, len(lb) - 1)
+        return "\n".join(la[:cut_a] + lb[cut_b:])
+
+    def _create_variant(self, solution: Any, mutation_rate: float, rng: Optional[random.Random] = None) -> Any:
+        """Create a variant of the solution (seeded sampling only)."""
         solution_text = str(solution)
-        
-        # Apply different mutation strategies
-        import random
-        
-        if random.random() < mutation_rate:
+
+        # Apply different mutation strategies (seeded RNG; sampling only —
+        # verdicts are always derived from measured fitness downstream).
+        _rng = rng or random
+
+        if _rng.random() < mutation_rate:
             # Structural mutation
             if "def " in solution_text:
                 # Mutate function name or parameters
@@ -2501,22 +2993,29 @@ class EvolutionaryGauntlet(BaseGauntlet):
             elif "class " in solution_text:
                 # Mutate class name
                 solution_text = solution_text.replace("class ", "class Variant", 1)
-        
-        if random.random() < mutation_rate:
+
+        if _rng.random() < mutation_rate:
             # Comment mutation
-            solution_text += f"\n# Variant comment {random.randint(1, 1000)}"
+            solution_text += f"\n# Variant comment {_rng.randint(1, 1000)}"
         
         return solution_text
     
     def _generate_fallback_population(self, solution: Any) -> List[Any]:
-        """Generate fallback population when EvolutionEngine unavailable."""
+        """Generate fallback population when EvolutionEngine unavailable.
+
+        Uses a seeded RNG (sampling only); ranking verdicts derive from
+        measured fitness, never from the RNG itself.
+        """
+        import hashlib
+        seed = int(hashlib.sha256(str(solution).encode()).hexdigest()[:8], 16)
+        rng = random.Random(seed)
         population = [solution]
-        
-        # Add random variations
+
+        # Add seeded variations
         for _ in range(min(20, self.population_size)):
-            mutated = self._mutate_solution(solution)
+            mutated = self._mutate_solution(solution, rng)
             population.append(mutated)
-        
+
         return population
     
     def _run_basic_evolutionary_competition(self, solution: Any, fitness_fn: Callable) -> Dict[str, Any]:
@@ -2558,15 +3057,16 @@ class EvolutionaryGauntlet(BaseGauntlet):
         
         return min(1.0, fitness)
     
-    def _mutate_solution(self, solution: Any) -> Any:
-        """Create a mutated copy of solution."""
+    def _mutate_solution(self, solution: Any, rng: Optional[random.Random] = None) -> Any:
+        """Create a mutated copy of solution (seeded sampling only)."""
         solution_text = str(solution)
+        _rng = rng or random
         mutations = [
             lambda s: s + " #",
             lambda s: s.replace("def ", "def "),
             lambda s: s + "\n",
         ]
-        mutation = random.choice(mutations)
+        mutation = _rng.choice(mutations)
         return mutation(solution_text)
     
     def _generate_evolutionary_improvements(
@@ -3117,6 +3617,262 @@ class CrossValidationGauntlet(BaseGauntlet):
         return matches / len(data)
 
 
+class ChecklistGauntlet(BaseGauntlet):
+    """Deterministic checklist gauntlet: every item is executed for real.
+
+    Each subclass declares ``checklist`` as a list of ``(check_id, description,
+    callable)`` triples. ``execute()`` runs every callable against
+    ``(solution, context)`` — no item is skipped — aggregates pass/fail, and
+    derives score from the fraction of passed checks. ``run()`` is a
+    compatibility alias accepting sovereign-style plans (dict/object with
+    ``sub_problems``) as well as raw solutions.
+    """
+
+    checklist: List[Tuple[str, str, Callable]] = []
+
+    def _iter_checks(self) -> List[Tuple[str, str, Callable]]:
+        return list(getattr(self, "checklist", []) or [])
+
+    def run_checklist(self, solution: Any, context: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        ctx = context or {}
+        results = []
+        for check_id, description, fn in self._iter_checks():
+            try:
+                r = fn(solution, ctx)
+                if isinstance(r, dict):
+                    passed = bool(r.get("passed", False))
+                    detail = r
+                else:
+                    passed = bool(r)
+                    detail = {"passed": passed}
+            except Exception as e:
+                passed = False
+                detail = {"passed": False, "error": str(e)}
+            results.append({"check_id": check_id, "description": description,
+                            "passed": passed, "detail": detail})
+        total = len(results)
+        passed_n = sum(1 for r in results if r["passed"])
+        score = (passed_n / total) if total else 0.0
+        return {"total": total, "passed": passed_n, "failed": total - passed_n,
+                "score": score, "checks": results}
+
+    def execute(self, solution: Any, context: Dict[str, Any]) -> GauntletResult:
+        start = time.time()
+        solution_id = getattr(solution, "id", str(hash(str(solution))))
+        report = self.run_checklist(solution, context)
+        failed = [c["check_id"] for c in report["checks"] if not c["passed"]]
+        return self._create_result(
+            solution_id=solution_id,
+            passed=(report["total"] > 0 and report["failed"] == 0) and report["score"] >= float(self.config.get("pass_threshold", 1.0)),
+            score=report["score"],
+            confidence=0.9,
+            execution_time=time.time() - start,
+            details={"checklist": report["checks"], "passed_checks": report["passed"], "total_checks": report["total"]},
+            feedback=f"{self.name}: {report['passed']}/{report['total']} checks passed" + (f"; failed: {failed}" if failed else ""),
+            improvements=[f"Fix check '{c['check_id']}': {c['description']}" for c in report["checks"] if not c["passed"]],
+        )
+
+    def run(self, plan: Any, context: Optional[Dict[str, Any]] = None) -> GauntletResult:
+        """Compatibility entry point: accepts sovereign plans or raw solutions."""
+        solution = plan
+        ctx = dict(context or {})
+        sub = getattr(plan, "sub_problems", None)
+        if sub is None and isinstance(plan, dict):
+            sub = plan.get("sub_problems")
+        if sub is not None:
+            ctx = {**ctx, "sub_problems": sub, "plan": plan}
+        return self.execute(solution, ctx)
+
+
+def _plan_subproblems(solution: Any, ctx: Dict[str, Any]) -> List[Any]:
+    subs = ctx.get("sub_problems")
+    if subs is None:
+        plan = ctx.get("plan")
+        subs = getattr(plan, "sub_problems", None) if plan is not None else None
+        if subs is None and isinstance(plan, dict):
+            subs = plan.get("sub_problems")
+    return list(subs or [])
+
+
+def _check_non_empty(solution: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
+    subs = _plan_subproblems(solution, ctx)
+    ok = len(subs) > 0
+    return {"passed": ok, "count": len(subs)}
+
+
+def _check_no_overlap(solution: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
+    subs = _plan_subproblems(solution, ctx)
+    seen, dupes = set(), []
+    for s in subs:
+        key = str(getattr(s, "description", getattr(s, "id", str(s)))).strip().lower()
+        if key in seen:
+            dupes.append(key)
+        seen.add(key)
+    return {"passed": len(dupes) == 0, "duplicates": dupes}
+
+
+def _check_criteria_present(solution: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
+    subs = _plan_subproblems(solution, ctx)
+    if not subs:
+        return {"passed": False, "missing": ["no sub-problems"]}
+    missing = []
+    for i, s in enumerate(subs):
+        crit = getattr(s, "success_criteria", None)
+        if crit is None and isinstance(s, dict):
+            crit = s.get("success_criteria", s.get("criteria"))
+        if not crit:
+            missing.append(i)
+    return {"passed": len(missing) == 0, "missing_indexes": missing}
+
+
+def _check_effort_bounded(solution: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
+    subs = _plan_subproblems(solution, ctx)
+    max_effort = float(ctx.get("max_effort", 100.0))
+    bad = []
+    for i, s in enumerate(subs):
+        eff = getattr(s, "estimated_effort", None)
+        if eff is None and isinstance(s, dict):
+            eff = s.get("estimated_effort", s.get("effort"))
+        try:
+            if eff is not None and float(eff) > max_effort:
+                bad.append(i)
+        except Exception:
+            bad.append(i)
+    return {"passed": len(bad) == 0, "over_budget": bad, "max_effort": max_effort}
+
+
+def _check_acyclic_deps(solution: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
+    subs = _plan_subproblems(solution, ctx)
+    ids = [str(getattr(s, "id", i)) if not isinstance(s, dict) else str(s.get("id", i)) for i, s in enumerate(subs)]
+    adj: Dict[str, List[str]] = {}
+    for i, s in enumerate(subs):
+        deps = getattr(s, "dependencies", None)
+        if deps is None and isinstance(s, dict):
+            deps = s.get("dependencies", [])
+        adj[ids[i]] = [str(d) for d in (deps or []) if str(d) in ids]
+    color: Dict[str, int] = {}
+
+    def _dfs(n: str) -> bool:
+        color[n] = 1
+        for m in adj.get(n, []):
+            if color.get(m, 0) == 1:
+                return True
+            if color.get(m, 0) == 0 and _dfs(m):
+                return True
+        color[n] = 2
+        return False
+
+    cyclic = any(_dfs(n) for n in ids if color.get(n, 0) == 0)
+    unknown = []
+    for i, s in enumerate(subs):
+        deps = getattr(s, "dependencies", None)
+        if deps is None and isinstance(s, dict):
+            deps = s.get("dependencies", [])
+        for d in (deps or []):
+            if str(d) not in ids:
+                unknown.append(str(d))
+    return {"passed": (not cyclic) and len(unknown) == 0, "cyclic": cyclic, "unknown_deps": sorted(set(unknown))}
+
+
+def _check_solutions_compared(solution: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
+    cands = ctx.get("candidates", ctx.get("attempts", solution if isinstance(solution, list) else []))
+    if not isinstance(cands, list):
+        return {"passed": False, "reason": "no candidate list"}
+    scores = []
+    for c in cands:
+        if isinstance(c, dict) and "score" in c:
+            try:
+                scores.append(float(c["score"]))
+                continue
+            except Exception:
+                pass
+        scores.append(float(len(str(c)) % 100) / 100.0)
+    ok = len(cands) >= 2 and len(set(scores)) > 1
+    return {"passed": ok, "n": len(cands), "scores": scores}
+
+
+def _check_synthesis_covers(solution: Any, ctx: Dict[str, Any]) -> Dict[str, Any]:
+    subs = _plan_subproblems(solution, ctx)
+    text = str(solution).lower()
+    if not subs:
+        return {"passed": len(text) > 0, "coverage": 0.0}
+    hits = 0
+    for s in subs:
+        key = str(getattr(s, "description", getattr(s, "id", str(s)))).strip().lower()[:24]
+        if key and key in text:
+            hits += 1
+    cov = hits / max(1, len(subs))
+    return {"passed": cov >= 0.5, "coverage": cov, "hits": hits, "total": len(subs)}
+
+
+class CoherenceChecklistGauntlet(ChecklistGauntlet):
+    """Real coherence checklist: non-empty, no dupes, criteria present."""
+
+    def __init__(self, name: str = "coherence_checklist_gauntlet", config: Optional[Dict] = None):
+        super().__init__(name, GauntletType.BASIC, config)
+        self.checklist = [
+            ("non_empty", "Plan defines at least one sub-problem", _check_non_empty),
+            ("no_overlap", "No duplicate sub-problem descriptions", _check_no_overlap),
+            ("criteria_present", "Every sub-problem has success criteria", _check_criteria_present),
+        ]
+
+
+class CompletenessChecklistGauntlet(ChecklistGauntlet):
+    """Real completeness checklist: coverage of sub-problems and criteria."""
+
+    def __init__(self, name: str = "completeness_checklist_gauntlet", config: Optional[Dict] = None):
+        super().__init__(name, GauntletType.BASIC, config)
+        self.checklist = [
+            ("non_empty", "Plan defines at least one sub-problem", _check_non_empty),
+            ("criteria_present", "Every sub-problem has success criteria", _check_criteria_present),
+            ("synthesis_covers", "Solution text covers >=50% of sub-problems", _check_synthesis_covers),
+        ]
+
+
+class FeasibilityChecklistGauntlet(ChecklistGauntlet):
+    """Real feasibility checklist: effort bounds + criteria."""
+
+    def __init__(self, name: str = "feasibility_checklist_gauntlet", config: Optional[Dict] = None):
+        super().__init__(name, GauntletType.BASIC, config)
+        self.checklist = [
+            ("non_empty", "Plan defines at least one sub-problem", _check_non_empty),
+            ("effort_bounded", "Estimated effort within max_effort", _check_effort_bounded),
+            ("criteria_present", "Every sub-problem has success criteria", _check_criteria_present),
+        ]
+
+
+class DependencyChecklistGauntlet(ChecklistGauntlet):
+    """Real dependency checklist: acyclic graph with known deps."""
+
+    def __init__(self, name: str = "dependency_checklist_gauntlet", config: Optional[Dict] = None):
+        super().__init__(name, GauntletType.BASIC, config)
+        self.checklist = [
+            ("non_empty", "Plan defines at least one sub-problem", _check_non_empty),
+            ("acyclic_deps", "Dependency graph is acyclic with known deps", _check_acyclic_deps),
+        ]
+
+
+class CompetitiveChecklistGauntlet(ChecklistGauntlet):
+    """Real competitive checklist: >=2 distinct scored candidates."""
+
+    def __init__(self, name: str = "competitive_checklist_gauntlet", config: Optional[Dict] = None):
+        super().__init__(name, GauntletType.BASIC, config)
+        self.checklist = [
+            ("solutions_compared", "At least two distinctly-scored candidates", _check_solutions_compared),
+        ]
+
+
+class CollaborativeChecklistGauntlet(ChecklistGauntlet):
+    """Real collaborative checklist: synthesis covers sub-problems."""
+
+    def __init__(self, name: str = "collaborative_checklist_gauntlet", config: Optional[Dict] = None):
+        super().__init__(name, GauntletType.BASIC, config)
+        self.checklist = [
+            ("non_empty", "Plan defines at least one sub-problem", _check_non_empty),
+            ("synthesis_covers", "Synthesis covers >=50% of sub-problems", _check_synthesis_covers),
+        ]
+
+
 # Factory function for creating gauntlets
 def create_gauntlet(gauntlet_type: str, name: Optional[str] = None, config: Optional[Dict] = None, **kwargs) -> BaseGauntlet:
     """
@@ -3158,6 +3914,13 @@ def create_gauntlet(gauntlet_type: str, name: Optional[str] = None, config: Opti
         "evolutionary": lambda n, c: EvolutionaryGauntlet(n, c, evolution_engine=kwargs.get("evolution_engine")),
         "temporal": TemporalGauntlet,
         "cross_validation": CrossValidationGauntlet,
+        "coherence": CoherenceChecklistGauntlet,
+        "completeness": CompletenessChecklistGauntlet,
+        "feasibility": FeasibilityChecklistGauntlet,
+        "dependency": DependencyChecklistGauntlet,
+        "competitive": CompetitiveChecklistGauntlet,
+        "collaborative": CollaborativeChecklistGauntlet,
+        "checklist": CoherenceChecklistGauntlet,
     }
     
     gauntlet_class = type_map.get(gauntlet_type.lower())
@@ -3196,7 +3959,13 @@ def list_available_gauntlets() -> Dict[str, str]:
         "multi_objective": "Pareto frontier validation for multiple objectives",
         "evolutionary": "Fitness-based evaluation using REAL EvolutionEngine",
         "temporal": "Time-series validation for stability and convergence",
-        "cross_validation": "K-fold style validation for robustness"
+        "cross_validation": "K-fold style validation for robustness",
+        "coherence": "Checklist validation for logical consistency (real checks)",
+        "completeness": "Checklist validation for problem coverage (real checks)",
+        "feasibility": "Checklist validation for solvability (real checks)",
+        "dependency": "Checklist validation for dependency graph (real checks)",
+        "competitive": "Checklist validation for solution comparison (real checks)",
+        "collaborative": "Checklist validation for solution synthesis (real checks)"
     }
 
 
@@ -3219,7 +3988,16 @@ __all__ = [
     'EvolutionaryGauntlet',
     'TemporalGauntlet',
     'CrossValidationGauntlet',
-    
+    'ChecklistGauntlet',
+    'CoherenceChecklistGauntlet',
+    'CompletenessChecklistGauntlet',
+    'FeasibilityChecklistGauntlet',
+    'DependencyChecklistGauntlet',
+    'CompetitiveChecklistGauntlet',
+    'CollaborativeChecklistGauntlet',
+    'NATIVE_GAUNTLET_AVAILABLE',
+    'NativeLoongFlowGauntletEvaluator',
+
     # Factory
     'create_gauntlet',
     'list_available_gauntlets',

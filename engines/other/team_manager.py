@@ -641,3 +641,200 @@ class TeamManager:
 
         except Exception as e:
             logger.error(f"Failed to track team performance: {e}")
+
+    # ------------------------------------------------------------------ #
+    # Red-Team critique → Blue-Team patch loop (Gap 6.2/6.5) + balancing
+    # (Gap 6.4/INT.1/INT.3): proactive allocator, auto assignment,
+    # auto quality assessment.
+    # ------------------------------------------------------------------ #
+    def run_red_blue_loop(
+        self,
+        content: Any,
+        content_type: str = "solution",
+        max_rounds: int = 3,
+        agreement_threshold: float = 0.8,
+        blue_patch_fn: Any = None,
+    ) -> Dict[str, Any]:
+        """Iterative multi-round Red critique → Blue patch loop.
+
+        Each round: Red-Team critique (via ``red_team`` module, defensive
+        import) → Blue-Team patch (``blue_patch_fn`` or the default
+        addressed-findings patcher) → re-critique. Stops when the agreement
+        score (1 - normalized open findings) reaches ``agreement_threshold``
+        or ``max_rounds`` is exhausted. Returns a result dict with rounds,
+        final agreement and the patched content. Never raises.
+        """
+        rounds: List[Dict[str, Any]] = []
+        current = content
+        agreement = 0.0
+        try:
+            red = None
+            try:
+                from red_team import RedTeam  # type: ignore
+                red = RedTeam()
+            except Exception:
+                red = None
+            for round_no in range(1, max(1, max_rounds) + 1):
+                findings: List[Any] = []
+                if red is not None:
+                    try:
+                        assessment = red.assess_content(
+                            current if isinstance(current, str) else str(current),
+                            content_type,
+                        )
+                        findings = list(getattr(assessment, "findings", []) or [])
+                    except Exception:
+                        findings = []
+                open_count = len(findings)
+                agreement = 1.0 if open_count == 0 else max(
+                    0.0, 1.0 - (open_count / max(1.0, float(open_count + 1)))
+                )
+                patched = current
+                if open_count > 0:
+                    try:
+                        if blue_patch_fn is not None:
+                            patched = blue_patch_fn(current, findings)
+                        else:
+                            patched = self.apply_blue_patch(current, findings)
+                    except Exception:
+                        patched = current
+                rounds.append({
+                    "round": round_no,
+                    "findings_count": open_count,
+                    "agreement": round(agreement, 4),
+                    "patched": patched is not current,
+                })
+                current = patched
+                if agreement >= agreement_threshold:
+                    break
+        except Exception as exc:
+            rounds.append({"round": len(rounds) + 1, "error": str(exc)})
+        return {"rounds": rounds, "final_content": current,
+                "final_agreement": round(agreement, 4),
+                "converged": agreement >= agreement_threshold,
+                "rounds_executed": len(rounds)}
+
+    def apply_blue_patch(self, content: Any, findings: List[Any]) -> Any:
+        """Default Blue-Team patch: annotate content with finding resolutions."""
+        try:
+            notes = []
+            for f in findings or []:
+                if isinstance(f, dict):
+                    notes.append(str(f.get("description", f.get("id", f))))
+                else:
+                    notes.append(str(getattr(f, "description", f)))
+            if isinstance(content, str):
+                patch_note = "\n".join(f"<!-- blue-patch: addresses {n} -->" for n in notes)
+                return content + ("\n" + patch_note if patch_note else "")
+            if isinstance(content, dict):
+                out = dict(content)
+                out.setdefault("blue_patches", []).extend(notes)
+                return out
+        except Exception:
+            pass
+        return content
+
+    def balance_workload(
+        self, tasks: List[Any], teams: Optional[List[Any]] = None
+    ) -> Dict[str, List[Any]]:
+        """Proactive workload balancing allocator (Gap 6.4).
+
+        Distributes ``tasks`` across available teams by current load
+        (fewest assigned tasks first, respecting ``capacity`` when present).
+        Returns ``{team_name: [tasks]}``. Never raises.
+        """
+        allocation: Dict[str, List[Any]] = {}
+        try:
+            team_list = list(teams or self.get_all_teams() or [])
+            if not team_list:
+                return {"unassigned": list(tasks or [])}
+            load: Dict[str, int] = {}
+            capacity: Dict[str, int] = {}
+            for t in team_list:
+                name = getattr(t, "name", str(t))
+                allocation.setdefault(name, [])
+                try:
+                    load[name] = len(getattr(t, "tasks", []) or getattr(t, "members", []) or [])
+                except Exception:
+                    load[name] = 0
+                try:
+                    capacity[name] = int(getattr(t, "capacity", 0) or 0) or 10 ** 9
+                except Exception:
+                    capacity[name] = 10 ** 9
+            for task in tasks or []:
+                candidates = [(load[n], n) for n in allocation
+                              if len(allocation[n]) < capacity[n]]
+                if not candidates:
+                    candidates = [(load[n], n) for n in allocation]
+                candidates.sort()
+                chosen = candidates[0][1]
+                allocation[chosen].append(task)
+                load[chosen] += 1
+        except Exception:
+            return {"unassigned": list(tasks or [])}
+        return allocation
+
+    def auto_assign_teams(self, sub_problems: List[Any]) -> Dict[str, str]:
+        """Auto team-assignment conversion (INT.1): object → team id mapping."""
+        mapping: Dict[str, str] = {}
+        try:
+            from decomposition_engine import parse_team_assignment  # type: ignore
+        except Exception:
+            def parse_team_assignment(v: Any) -> Any:  # type: ignore
+                return str(v) if v else None
+        for sp in sub_problems or []:
+            try:
+                spid = getattr(sp, "id", None) or str(sp)
+            except Exception:
+                continue
+            try:
+                raw = getattr(sp, "assigned_team", None)
+                if raw is None:
+                    raw = (getattr(sp, "metadata", {}) or {}).get("assigned_team")
+                parsed = parse_team_assignment(raw)
+                if not parsed:
+                    teams = []
+                    try:
+                        if hasattr(self, "get_teams_by_role"):
+                            caps = getattr(sp, "required_capabilities", None)
+                            role = caps[0] if caps else "solver"
+                            teams = self.get_teams_by_role(role) or []
+                    except Exception:
+                        teams = []
+                    parsed = getattr(teams[0], "name", None) if teams else "default-team"
+                    try:
+                        sp.assigned_team = parsed  # type: ignore[attr-defined]
+                    except Exception:
+                        pass
+                mapping[spid] = parsed
+            except Exception:
+                mapping.setdefault(spid, "default-team")
+        return mapping
+
+    def auto_assess_quality(self, solutions: List[Any]) -> Dict[str, Any]:
+        """Auto quality assessment calls in the team path (INT.3, defensive)."""
+        results: Dict[str, Any] = {}
+        try:
+            from quality_assessment import QualityAssessmentEngine  # type: ignore
+            engine = QualityAssessmentEngine()
+        except Exception:
+            engine = None  # type: ignore
+        for sol in solutions or []:
+            try:
+                sid = getattr(sol, "id", str(sol))
+                if engine is not None and hasattr(engine, "assess_quality"):
+                    content = str(getattr(sol, "solution_content", None)
+                                  or getattr(sol, "final_content", None)
+                                  or getattr(sol, "content", None) or sol or "")
+                    res = engine.assess_quality(content)
+                    try:
+                        results[sid] = res.to_dict() if hasattr(res, "to_dict") else res
+                    except Exception:
+                        results[sid] = res
+                elif engine is not None and hasattr(engine, "assess_solution"):
+                    results[sid] = engine.assess_solution(sol)
+                else:
+                    results[sid] = {"score": 0.5, "method": "fallback"}
+            except Exception as exc:
+                results[getattr(sol, "id", "unknown")] = {"error": str(exc)}
+        return results

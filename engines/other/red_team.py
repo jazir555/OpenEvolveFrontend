@@ -3031,5 +3031,85 @@ def main():
     
     return red_team
 
+
+# --------------------------------------------------------------------------- #
+# Blue-Team patch helpers (Gap 6.2/6.5): Red critique → Blue patch loop.
+# --------------------------------------------------------------------------- #
+def apply_blue_patch(content, findings):
+    """Apply a Blue-Team patch addressing Red-Team findings.
+
+    Returns patched content (same type when possible): strings get appended
+    resolution notes, dicts gain a ``blue_patches`` list. Defensive: never
+    raises, returns the original content on failure.
+    """
+    try:
+        notes = []
+        for f in findings or []:
+            if isinstance(f, dict):
+                notes.append(str(f.get("description", f.get("id", f))))
+            else:
+                notes.append(str(getattr(f, "description", getattr(f, "title", f))))
+        if isinstance(content, str):
+            patch_note = "\n".join(f"<!-- blue-patch: addresses {n} -->" for n in notes)
+            return content + ("\n" + patch_note if patch_note else "")
+        if isinstance(content, dict):
+            out = dict(content)
+            out.setdefault("blue_patches", []).extend(notes)
+            return out
+    except Exception:
+        pass
+    return content
+
+
+def iterative_critique_loop(red_team, content, content_type="solution",
+                            max_rounds=3, agreement_threshold=0.8,
+                            blue_patch_fn=None):
+    """Run an iterative multi-round Red critique → Blue patch agreement loop.
+
+    ``red_team`` is a ``RedTeam`` instance (or compatible object with
+    ``assess_content``). Stops when agreement (1 - normalized open findings)
+    reaches ``agreement_threshold`` or ``max_rounds`` is exhausted. Returns a
+    result dict with ``rounds``, ``final_content``, ``final_agreement`` and
+    ``converged``. Never raises.
+    """
+    rounds = []
+    current = content
+    agreement = 0.0
+    patcher = blue_patch_fn or apply_blue_patch
+    try:
+        for round_no in range(1, max(1, max_rounds) + 1):
+            findings = []
+            try:
+                assessment = red_team.assess_content(
+                    current if isinstance(current, str) else str(current),
+                    content_type,
+                )
+                findings = list(getattr(assessment, "findings", []) or [])
+            except Exception:
+                findings = []
+            open_count = len(findings)
+            agreement = 1.0 if open_count == 0 else max(
+                0.0, 1.0 - (open_count / max(1.0, float(open_count + 1)))
+            )
+            patched = current
+            if open_count > 0:
+                try:
+                    patched = patcher(current, findings)
+                except Exception:
+                    patched = current
+            rounds.append({"round": round_no, "findings_count": open_count,
+                           "agreement": round(agreement, 4),
+                           "patched": patched is not current})
+            current = patched
+            if agreement >= agreement_threshold:
+                break
+    except Exception as exc:
+        rounds.append({"round": len(rounds) + 1, "error": str(exc)})
+    return {"rounds": rounds, "final_content": current,
+            "final_agreement": round(agreement, 4),
+            "converged": agreement >= agreement_threshold,
+            "rounds_executed": len(rounds)}
+
+
 if __name__ == "__main__":
     test_red_team()

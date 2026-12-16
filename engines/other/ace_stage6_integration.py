@@ -21,10 +21,22 @@ class ACEStage6Integration:
 
     def __init__(self, extractor: Any = None):
         self.extractor = extractor
+        self.extractor_source = "injected" if extractor is not None else None
+        if self.extractor is None:
+            # Preferred: Layer-2 WorkflowKnowledgeExtractor (real Stage 0/3/5 logic).
+            try:
+                from knowledge_engine.layer2.workflow_knowledge_extractor import (
+                    WorkflowKnowledgeExtractor,
+                )
+                self.extractor = WorkflowKnowledgeExtractor()
+                self.extractor_source = "knowledge_engine.layer2"
+            except Exception as exc:
+                logger.debug("ACE Stage6: layer2 extractor unavailable (%s)", exc)
         if self.extractor is None:
             try:
                 from ace_workflow_knowledge_extractor import ACEWorkflowKnowledgeExtractor
                 self.extractor = ACEWorkflowKnowledgeExtractor()
+                self.extractor_source = "ace_workflow_knowledge_extractor"
             except Exception as exc:  # pragma: no cover - missing module fallback
                 logger.warning("ACE Stage6: extractor unavailable (%s)", exc)
                 self.extractor = None

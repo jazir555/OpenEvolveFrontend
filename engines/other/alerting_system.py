@@ -822,6 +822,319 @@ def create_adaptive_high_complexity_alert(
     )
 
 
+# ---------------------------------------------------------------------------
+# UPGRADES (ALERTING Next Steps): DB backend, escalation, rules DSL,
+# incident aggregation, Prometheus export. Dashboard UI stays out of scope.
+# ---------------------------------------------------------------------------
+
+import re as _re
+import sqlite3 as _sqlite3
+
+
+class SQLiteAlertStore(AlertStore):
+    """SQLite-backed alert storage (same interface as other stores)."""
+
+    _SCHEMA = """
+    CREATE TABLE IF NOT EXISTS alerts (
+        id TEXT PRIMARY KEY,
+        data TEXT NOT NULL
+    )
+    """
+
+    def __init__(self, db_path: str = "alerts.db"):
+        self.db_path = db_path
+        self._local = threading.local()
+        self._init_schema()
+
+    def _conn(self) -> "_sqlite3.Connection":
+        conn = getattr(self._local, "conn", None)
+        if conn is None:
+            conn = _sqlite3.connect(self.db_path, check_same_thread=False)
+            conn.execute(self._SCHEMA)
+            conn.commit()
+            self._local.conn = conn
+        return conn
+
+    def _init_schema(self) -> None:
+        self._conn()
+
+    def save_alert(self, alert: Alert) -> bool:
+        try:
+            self._conn().execute(
+                "INSERT OR REPLACE INTO alerts (id, data) VALUES (?, ?)",
+                (alert.id, json.dumps(alert.to_dict())))
+            self._conn().commit()
+            return True
+        except Exception as exc:
+            logger.error("SQLite save failed: %s", exc)
+            return False
+
+    def get_alert(self, alert_id: str) -> Optional[Alert]:
+        row = self._conn().execute(
+            "SELECT data FROM alerts WHERE id = ?", (alert_id,)).fetchone()
+        return Alert.from_dict(json.loads(row[0])) if row else None
+
+    def get_all_alerts(self) -> List[Alert]:
+        rows = self._conn().execute("SELECT data FROM alerts").fetchall()
+        return [Alert.from_dict(json.loads(r[0])) for r in rows]
+
+    def update_alert(self, alert: Alert) -> bool:
+        return self.save_alert(alert)
+
+    def delete_alert(self, alert_id: str) -> bool:
+        cur = self._conn().execute("DELETE FROM alerts WHERE id = ?",
+                                   (alert_id,))
+        self._conn().commit()
+        return cur.rowcount > 0
+
+    def get_alerts_by_severity(self, severity: str) -> List[Alert]:
+        return [a for a in self.get_all_alerts() if a.severity == severity]
+
+    def get_alerts_by_component(self, component: str) -> List[Alert]:
+        return [a for a in self.get_all_alerts() if a.component == component]
+
+
+_SEVERITY_RANK = {"info": 0, "warning": 1, "error": 2, "critical": 3}
+_RANK_SEVERITY = {v: k for k, v in _SEVERITY_RANK.items()}
+
+
+@dataclass
+class EscalationPolicy:
+    """Escalate alerts of >= min_severity left open longer than after_seconds."""
+    name: str = "default"
+    min_severity: str = "error"
+    after_seconds: float = 3600.0
+    bump_to: Optional[str] = None  # e.g. error -> critical
+    notify_channels: List[NotificationChannel] = field(default_factory=list)
+
+
+@dataclass
+class EscalationRecord:
+    alert_id: str = ""
+    policy: str = ""
+    at: datetime = field(default_factory=datetime.now)
+    from_severity: str = ""
+    to_severity: str = ""
+
+
+class AlertEscalator:
+    """Applies EscalationPolicies to a manager's open alerts."""
+
+    def __init__(self, policies: Optional[List[EscalationPolicy]] = None):
+        self.policies = policies or [EscalationPolicy()]
+        self.history: List[EscalationRecord] = []
+        self._lock = threading.Lock()
+
+    def escalate_overdue(self, manager: "AlertManager",
+                         now: Optional[datetime] = None) -> List[EscalationRecord]:
+        now = now or datetime.now()
+        applied: List[EscalationRecord] = []
+        for alert in manager.get_all_alerts():
+            if alert.status not in (AlertStatus.OPEN.value,):
+                continue
+            age = (now - (alert.last_seen or alert.created_at)).total_seconds()
+            for policy in self.policies:
+                if (_SEVERITY_RANK.get(alert.severity, 0)
+                        >= _SEVERITY_RANK.get(policy.min_severity, 0)
+                        and age >= policy.after_seconds):
+                    to_sev = policy.bump_to or alert.severity
+                    record = EscalationRecord(
+                        alert_id=alert.id, policy=policy.name, at=now,
+                        from_severity=alert.severity, to_severity=to_sev)
+                    alert.severity = to_sev
+                    alert.status = AlertStatus.ESCALATED.value
+                    alert.updated_at = now
+                    manager.storage.update_alert(alert)
+                    if policy.notify_channels:
+                        manager.notification_service.send_notification(
+                            alert, policy.notify_channels)
+                    with self._lock:
+                        self.history.append(record)
+                    applied.append(record)
+                    break
+        return applied
+
+
+# -- Rules DSL: "severity == 'critical' and (component == 'x' or occurrences > 3)"
+_TOKEN_RE = _re.compile(
+    r"\s*(\(|\)|==|!=|>=|<=|>|<|\band\b|\bor\b|\bnot\b"
+    r"|[A-Za-z_][A-Za-z0-9_.]*|'[^']*'|\"[^\"]*\"|-?\d+(?:\.\d+)?)")
+
+
+def _tokenize(rule: str) -> List[str]:
+    tokens = [t for t in _TOKEN_RE.findall(rule) if t.strip()]
+    if not tokens or "".join(tokens).replace(" ", "") != rule.replace(" ", ""):
+        raise ValueError(f"invalid rule syntax near: {rule!r}")
+    return tokens
+
+
+def compile_alert_rule(rule: str):
+    """Compile a small boolean DSL into a predicate over Alert objects."""
+    tokens = _tokenize(rule)
+    pos = [0]
+
+    def _peek():
+        return tokens[pos[0]] if pos[0] < len(tokens) else None
+
+    def _next():
+        tok = tokens[pos[0]]
+        pos[0] += 1
+        return tok
+
+    def _parse_expr():
+        node = _parse_term()
+        while _peek() == "or":
+            _next()
+            rhs = _parse_term()
+            node = (lambda l=node, r=rhs: lambda a: l(a) or r(a))()
+        return node
+
+    def _parse_term():
+        node = _parse_factor()
+        while _peek() == "and":
+            _next()
+            rhs = _parse_factor()
+            node = (lambda l=node, r=rhs: lambda a: l(a) and r(a))()
+        return node
+
+    def _parse_factor():
+        if _peek() == "not":
+            _next()
+            inner = _parse_factor()
+            return lambda a: not inner(a)
+        if _peek() == "(":
+            _next()
+            node = _parse_expr()
+            if _next() != ")":
+                raise ValueError("missing closing paren")
+            return node
+        return _parse_comparison()
+
+    def _literal(tok: str):
+        if (tok.startswith("'") and tok.endswith("'")) or (
+                tok.startswith('"') and tok.endswith('"')):
+            return tok[1:-1]
+        try:
+            return float(tok) if "." in tok else int(tok)
+        except ValueError:
+            raise ValueError(f"bad literal {tok!r}")
+
+    def _field(alert: Alert, name: str):
+        if "." in name:
+            head, rest = name.split(".", 1)
+            base = getattr(alert, head, None)
+            if isinstance(base, dict):
+                return base.get(rest)
+            return getattr(base, rest, None) if base else None
+        return getattr(alert, name, None)
+
+    def _parse_comparison():
+        fname = _next()
+        if not _re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*", fname):
+            raise ValueError(f"expected field, got {fname!r}")
+        op = _next()
+        if op not in ("==", "!=", ">", ">=", "<", "<="):
+            raise ValueError(f"expected operator, got {op!r}")
+        value = _literal(_next())
+
+        def _pred(alert: Alert, _f=fname, _o=op, _v=value):
+            actual = _field(alert, _f)
+            try:
+                if _o == "==":
+                    return actual == _v
+                if _o == "!=":
+                    return actual != _v
+                if actual is None:
+                    return False
+                if _o == ">":
+                    return actual > _v
+                if _o == ">=":
+                    return actual >= _v
+                if _o == "<":
+                    return actual < _v
+                return actual <= _v
+            except TypeError:
+                return False
+        return _pred
+
+    try:
+        pred = _parse_expr()
+    except IndexError:
+        raise ValueError(f"truncated rule: {rule!r}")
+    if pos[0] != len(tokens):
+        raise ValueError(f"trailing tokens in rule: {tokens[pos[0]:]}")
+    return pred
+
+
+def filter_alerts(alerts: List[Alert], rule: str) -> List[Alert]:
+    """Filter alerts with the rules DSL."""
+    pred = compile_alert_rule(rule)
+    return [a for a in alerts if pred(a)]
+
+
+# -- Incident aggregation ------------------------------------------------------
+
+@dataclass
+class Incident:
+    incident_id: str = ""
+    group: str = ""
+    count: int = 0
+    first_seen: Optional[datetime] = None
+    last_seen: Optional[datetime] = None
+    max_severity: str = "info"
+    member_ids: List[str] = field(default_factory=list)
+
+
+def aggregate_incidents(alerts: List[Alert], window_seconds: float = 3600.0,
+                        group_by: str = "component") -> List[Incident]:
+    """Group alerts into incidents by (group key, time window)."""
+    def _key(a: Alert) -> str:
+        return str(getattr(a, group_by, "unknown") or "unknown")
+
+    buckets: Dict[tuple, List[Alert]] = {}
+    for alert in sorted(alerts,
+                        key=lambda a: a.first_seen or a.created_at):
+        ts = (alert.first_seen or alert.created_at).timestamp()
+        window = int(ts // max(window_seconds, 1))
+        buckets.setdefault((_key(alert), window), []).append(alert)
+    incidents = []
+    for (group, window), members in buckets.items():
+        sevs = [_SEVERITY_RANK.get(m.severity, 0) for m in members]
+        incidents.append(Incident(
+            incident_id=hashlib.md5(f"{group}:{window}".encode()).hexdigest()[:12],
+            group=group, count=len(members),
+            first_seen=min(m.first_seen or m.created_at for m in members),
+            last_seen=max(m.last_seen or m.updated_at for m in members),
+            max_severity=_RANK_SEVERITY[max(sevs)] if sevs else "info",
+            member_ids=[m.id for m in members]))
+    return sorted(incidents, key=lambda i: i.count, reverse=True)
+
+
+# -- Prometheus export ------------------------------------------------------------
+
+def alerts_to_prometheus(alerts: List[Alert],
+                         job: str = "openevolve_alerts") -> str:
+    """Render alert counts in Prometheus text exposition format."""
+    by_sev: Dict[str, int] = {}
+    by_status: Dict[str, int] = {}
+    by_component: Dict[str, int] = {}
+    for a in alerts:
+        by_sev[a.severity] = by_sev.get(a.severity, 0) + 1
+        by_status[a.status] = by_status.get(a.status, 0) + 1
+        by_component[a.component] = by_component.get(a.component, 0) + 1
+    lines = []
+    for metric, groups in (("alerts_by_severity", by_sev),
+                           ("alerts_by_status", by_status),
+                           ("alerts_by_component", by_component)):
+        label = metric.split("_")[-1].rstrip("s")
+        lines.append(f"# HELP {metric} OpenEvolve alert counts.")
+        lines.append(f"# TYPE {metric} gauge")
+        for key, count in sorted(groups.items()):
+            safe = str(key).replace('"', '_')
+            lines.append(f'{metric}{{job="{job}",{label}="{safe}"}} {count}')
+    return "\n".join(lines) + "\n"
+
+
 __all__ = [
     'Alert',
     'AlertSeverity',
@@ -835,4 +1148,13 @@ __all__ = [
     'AlertManager',
     'get_alert_manager',
     'reset_alert_manager',
+    'SQLiteAlertStore',
+    'EscalationPolicy',
+    'EscalationRecord',
+    'AlertEscalator',
+    'compile_alert_rule',
+    'filter_alerts',
+    'Incident',
+    'aggregate_incidents',
+    'alerts_to_prometheus',
 ]

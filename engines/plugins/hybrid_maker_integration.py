@@ -111,8 +111,9 @@ class HybridMAKEREngine:
             )
         
         if config.mode == HybridMode.ADAPTIVE:
-            # For adaptive mode, we'll use both and choose based on problem characteristics
-            pass
+            # Adaptive mode uses both engines; route per problem depth/complexity.
+            self.adaptive_recursive_depth_threshold = 3
+            self.adaptive_candidate_threshold = 3
     
     def generate_proof(
         self,

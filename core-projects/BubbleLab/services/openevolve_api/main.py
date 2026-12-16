@@ -48,22 +48,15 @@ try:
     from .api.maker import router as maker_router
     from .api.suggestions import router as suggestions_router
     from .api.sovereign import router as sovereign_router
+    from .api.bubble import router as bubble_router
+    from .api.ops import router as ops_router
+    from .api.pes_surface import router as pes_surface_router
     from .services.execution_service import execution_manager
 except ImportError:
     # Fall back to absolute imports (when run directly)
-    from api import (
-        workflows,
-        teams,
-        teams_enhanced,
-        gauntlets,
-        execution,
-        settings,
-        icr,
-        determinism,
-        decomposition,
-        adversarial,
-        evolution,
-    )
+    from api.bubble import router as bubble_router
+    from api.ops import router as ops_router
+    from api.pes_surface import router as pes_surface_router
     from api.openevolve_v1 import router as openevolve_v1_router
     from api.parameters import router as parameters_router
     from api.monitoring import router as monitoring_router
@@ -133,10 +126,15 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# CORS middleware
+# CORS middleware (origins env-configurable; localhost defaults preserved)
+try:
+    from .core.errors import cors_origins
+except ImportError:  # pragma: no cover - absolute import fallback
+    from core.errors import cors_origins
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://localhost:3000"],  # BubbleLab frontend
+    allow_origins=cors_origins(),  # BubbleLab frontend
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -144,11 +142,40 @@ app.add_middleware(
 
 # Request metrics middleware (dependency-free, stdlib + Starlette only)
 try:
-    from .api.metrics import MetricsMiddleware
+    from .api.metrics import MetricsMiddleware, prometheus_text
+    from .core.errors import (
+        CorrelationIdMiddleware,
+        SecurityHeadersMiddleware,
+        install_exception_handlers,
+    )
+    from .core.auth_middleware import AuthMiddleware
+    from .core.rate_limit import RateLimitMiddleware
+    from .core.audit import AuditMiddleware
 except ImportError:  # pragma: no cover - absolute import fallback
-    from api.metrics import MetricsMiddleware
+    from api.metrics import MetricsMiddleware, prometheus_text
+    from core.errors import (
+        CorrelationIdMiddleware,
+        SecurityHeadersMiddleware,
+        install_exception_handlers,
+    )
+    from core.auth_middleware import AuthMiddleware
+    from core.rate_limit import RateLimitMiddleware
+    from core.audit import AuditMiddleware
+
+# Standardized error envelope for HTTP/validation/unexpected errors.
+install_exception_handlers(app)
 
 app.add_middleware(MetricsMiddleware)
+# Global API-key/JWT verification on all protected routers.
+app.add_middleware(AuthMiddleware)
+# Per-API-key rate limiting with X-RateLimit-* headers + 429s.
+app.add_middleware(RateLimitMiddleware)
+# Persistent audit log (outer than auth/rate-limit so denials are logged too).
+app.add_middleware(AuditMiddleware)
+# HSTS + optional HTTPS redirect (active only when configured).
+app.add_middleware(SecurityHeadersMiddleware)
+# Correlation IDs (outermost so every layer can read scope["correlation_id"]).
+app.add_middleware(CorrelationIdMiddleware)
 
 # Include routers
 app.include_router(workflows.router, prefix="/api/workflows", tags=["workflows"])
@@ -217,6 +244,17 @@ app.include_router(suggestions_router, prefix="/suggestions", tags=["suggestions
 # modules that were previously only reachable via the standalone api_server.py.
 app.include_router(sovereign_router, prefix="/sovereign", tags=["sovereign"])
 
+# BubbleLabs integration surface: content-analyze + decompose (Bearer auth).
+app.include_router(bubble_router, prefix="/api", tags=["bubblelabs-integration"])
+
+# Operational surface: persistent audit log + DB-backed API key management.
+app.include_router(ops_router, prefix="/api", tags=["ops"])
+
+# PES workflow/evolution/checkpoint surface wired to the real engine
+# (honest 503 where the engine is unavailable). Mounted alongside the
+# upstream openevolve_pes_enhanced router below.
+app.include_router(pes_surface_router, prefix="/api/pes-enhanced", tags=["pes-enhanced-workflows"])
+
 # PES Enhanced router. The module lives at the repo root
 # (openevolve_pes_enhanced/) and is NOT part of this service package, so it is
 # imported defensively. If the package is importable we mount its real router
@@ -260,14 +298,22 @@ else:
     _pes_fallback = _PESFallbackRouter(prefix="/api/pes-enhanced", tags=["pes-enhanced"])
 
     async def _pes_unavailable():
+        # Standardized error envelope (BL-1006), kept only for paths with no
+        # real backing. The pes_surface router above covers workflow/execute,
+        # evolution/run and checkpoints with real engine wiring.
+        import time as _time
+
+        reason = _pes_unavailable_reason or "unknown"
         return _PESJSONResponse(
             status_code=501,
             content={
-                "error": "PES enhanced unavailable",
-                "detail": (
-                    "PES enhanced unavailable: missing dependency "
-                    f"{_pes_unavailable_reason or 'unknown'}"
-                ),
+                "success": False,
+                "code": "BL-1006",
+                "message": f"PES enhanced unavailable: missing dependency {reason}",
+                "detail": f"PES enhanced unavailable: missing dependency {reason}",
+                "correlationId": "",
+                "documentationUrl": "https://docs.bubblelab.io/errors/BL-1006",
+                "timestamp": _time.strftime("%Y-%m-%dT%H:%M:%SZ", _time.gmtime()),
             },
         )
 
@@ -284,6 +330,16 @@ else:
             _pes_path, _pes_unavailable, methods=["GET", "POST"]
         )
     app.include_router(_pes_fallback, tags=["pes-enhanced"])
+
+# Prometheus exposition (docs/deployment/CI_CD.md §Monitoring).
+# Dependency-free text format rendered from the in-memory metrics collector.
+@app.get("/metrics", include_in_schema=False)
+async def prometheus_metrics():
+    """Prometheus exposition endpoint (no auth: for scrapers)."""
+    from fastapi.responses import PlainTextResponse as _PlainTextResponse
+
+    return _PlainTextResponse(prometheus_text(), media_type="text/plain; version=0.0.4")
+
 
 # Health check
 @app.get("/health")

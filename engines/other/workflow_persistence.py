@@ -365,3 +365,44 @@ def _to_float(value: Any) -> Optional[float]:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+# ----------------------------------------------------------------------
+# Resume API (Critical Gaps): restart-surviving load + continue.
+# ----------------------------------------------------------------------
+def save_checkpoint(store: "WorkflowRunStore", state: Any) -> None:
+    """Persist a restart-surviving checkpoint of ``state`` (alias of upsert)."""
+    store.init_database()
+    store.upsert_run(state)
+
+
+def load_checkpoint(store: "WorkflowRunStore", workflow_id: str) -> Any:
+    """Load a previously saved checkpoint; ``None`` when absent."""
+    store.init_database()
+    return store.get_run(workflow_id)
+
+
+def resume_run(
+    store: "WorkflowRunStore",
+    workflow_id: str,
+    mark_status: str = "resumed",
+) -> Any:
+    """Load a run and mark it continuable after a restart.
+
+    Returns the restored state with ``status`` set to ``mark_status`` and
+    re-persisted, or ``None`` when no checkpoint exists. Never raises for a
+    missing run (returns ``None``); DB errors propagate to the caller.
+    """
+    store.init_database()
+    state = store.get_run(workflow_id)
+    if state is None:
+        return None
+    try:
+        state.status = mark_status
+    except Exception:
+        pass
+    try:
+        store.upsert_run(state)
+    except Exception:
+        pass
+    return state

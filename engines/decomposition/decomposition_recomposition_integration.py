@@ -545,6 +545,31 @@ Provide a detailed, comprehensive solution."""
             }]
 
 
+def _solution_solver_can_solve(self, problem_description: str, context: Dict[str, Any] | None = None) -> Dict[str, Any]:
+    """Honest capability check: team present, problem non-empty, engine usable.
+
+    Returns a dict (never raises) so callers can gate without try/except.
+    """
+    context = context or {}
+    reasons: list = []
+    if not problem_description or not problem_description.strip():
+        reasons.append("empty problem description")
+    team_ok = self.team is not None and bool(getattr(self.team, "agents", True))
+    if not team_ok:
+        reasons.append("no team/agents configured")
+    engine_ok = self.maker_engine is not None and hasattr(self.maker_engine, "generate_solution")
+    if not engine_ok:
+        reasons.append("maker engine unavailable")
+    depth = int(getattr(self.config, "max_decomposition_depth", 5) or 5)
+    estimated_subproblems = max(1, min(depth, len(problem_description.split()) // 20 + 1)) if problem_description else 0
+    return {"can_solve": not reasons, "reasons": reasons,
+            "estimated_subproblems": estimated_subproblems,
+            "mode": str(getattr(self.config, "mode", ""))}
+
+
+SolutionSolver.can_solve = _solution_solver_can_solve  # type: ignore[attr-defined]
+
+
 def create_solution_solver(
     team: Team,
     mode: SolverMode = SolverMode.HYBRID_APPROACH,
@@ -659,6 +684,29 @@ __all__ = [
 
 
 class DecompositionRecompositionPipeline:
-    """Stub class for decomposition recomposition pipeline."""
-    def __init__(self, *args, **kwargs):
-        pass
+    """Batch pipeline delegating to :func:`quick_solve` / :class:`SolutionSolver`."""
+
+    def __init__(self, solver: SolutionSolver | None = None, batch_size: int = 10):
+        self.solver = solver
+        self.batch_size = max(1, int(batch_size or 10))
+        self.results: list = []
+
+    def run(self, problems: list, context: Dict[str, Any] | None = None) -> list:
+        context = context or {}
+        out = []
+        for problem in problems[: self.batch_size]:
+            if self.solver is not None:
+                try:
+                    solution, meta = self.solver.solve(str(problem), context)
+                    out.append({"problem": problem, "solution": solution,
+                                "metadata": meta, "success": True})
+                    continue
+                except Exception as exc:
+                    out.append({"problem": problem, "solution": "",
+                                "metadata": {"error": str(exc)[:300]}, "success": False})
+                    continue
+            res = quick_solve(str(problem))
+            out.append({"problem": problem, "solution": res.solution,
+                        "metadata": res.metadata, "success": res.success})
+        self.results.extend(out)
+        return out

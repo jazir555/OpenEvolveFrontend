@@ -21,6 +21,9 @@ import numpy as np
 
 # Skip these tests if the long_horizon module is not available
 pytest.importorskip("openevolve.long_horizon")
+# StateManager requires live database backends; skip gracefully when absent.
+pytest.importorskip("pymongo", reason="long_horizon StateManager requires pymongo")
+pytest.importorskip("neo4j", reason="long_horizon StateManager requires neo4j")
 
 from openevolve.long_horizon import (
     StateManager,

@@ -18,18 +18,31 @@ from datetime import datetime, UTC
 from typing import Dict, Any, Optional, List
 from pydantic import BaseModel, Field, model_validator
 
-# Import LoongFlow adapter
+# Import LoongFlow adapter (never mutates sys.path at import time).
 try:
     from openevolve.integrations.loongflow_adapter import LoongFlowAdapter
 except ImportError:
-    # Fallback for direct execution
+    # Fallback for direct execution: load sibling file by explicit path
+    # via importlib instead of sys.path.insert(0, ...) so the inner
+    # utils/ package can never shadow the repo-root utils/ package.
     try:
-        import sys
-        from pathlib import Path
-        sys.path.insert(0, str(Path(__file__).parent.parent))
-        from openevolve.integrations.loongflow_adapter import LoongFlowAdapter
-    except ImportError:
-        # Create a mock adapter for testing
+        import importlib.util as _ilu
+        from pathlib import Path as _Path
+        _adapter_path = (
+            _Path(__file__).resolve().parent.parent
+            / "integrations" / "loongflow_adapter.py"
+        )
+        _spec = _ilu.spec_from_file_location(
+            "_loongflow_adapter_fallback", str(_adapter_path)
+        )
+        if _spec and _spec.loader and _adapter_path.is_file():
+            _adapter_mod = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_adapter_mod)
+            LoongFlowAdapter = getattr(_adapter_mod, "LoongFlowAdapter", None)
+        else:
+            LoongFlowAdapter = None
+    except Exception:
+        # Honest degradation for testing when the adapter is absent.
         LoongFlowAdapter = None
 
 logger = logging.getLogger(__name__)

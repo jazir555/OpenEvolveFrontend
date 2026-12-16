@@ -248,11 +248,25 @@ from monitoring_system import add_metric, trace_operation, MetricType
 from resource_manager import ResourceManager, create_resource_limits_from_config, ResourceLimitExceeded
 from mdap_engine import MDAPConfig, MDAPTask, MDAPStep, MDAPOrchestrator, RedFlagRules
 from maker_engine import MakerConfig, MakerEngine, MakerStep, FileCheckpointStore
-from utils.entanglement_utils import (
-    normalize_entanglement_matrix,
-    serialize_entanglement_matrix,
-    build_symbolic_entanglement_matrix,
-)
+try:
+    from utils.entanglement_utils import (
+        normalize_entanglement_matrix,
+        serialize_entanglement_matrix,
+        build_symbolic_entanglement_matrix,
+    )
+except Exception:  # defensive: sys.path may be shadowed (e.g. core-projects
+    # ``utils/`` package earlier on sys.path); fall back to inert locals so
+    # module import never breaks. Real helpers are used whenever importable.
+    def normalize_entanglement_matrix(matrix=None, allowed_ids=None,
+                                     enforce_symmetry=True, strict=False):
+        return dict(matrix or {})
+
+    def serialize_entanglement_matrix(matrix):
+        return dict(matrix or {})
+
+    def build_symbolic_entanglement_matrix(sub_problems=(), allowed_ids=None,
+                                          enforce_symmetry=True, strict=False):
+        return {}, {}
 
 # Import new MAKER v2 integration (complete arXiv:2511.09030 implementation)
 from maker_workflow_integration import (
@@ -7768,3 +7782,106 @@ def verify_with_lean(workflow_or_node) -> Dict[str, Any]:
     except Exception as e:
         logger.warning(f"Lean verification failed: {e}")
         return {"verified": False, "error": str(e)}
+
+
+# ============================================================================
+# SOVEREIGN GAPS WIRING (implementation-agent owned)
+# ============================================================================
+def _sovereign_check_entry_permission(user=None, action="sovereign:execute"):
+    """RBAC gate for sovereign management entry points (MASTER_TASKS #42).
+
+    Defensive: deny-closed only when RBAC is configured, permissive default
+    with a warning otherwise. Returns True when allowed; raises
+    PermissionError when denied under a configured RBAC system.
+    """
+    try:
+        import importlib.util as _ilu
+        import os as _os
+        spec = _ilu.find_spec("rbac_enhanced")
+        if spec is None:
+            for cand in (
+                os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                             "..", "security", "rbac_enhanced.py"),
+            ):
+                if os.path.exists(cand):
+                    import importlib.util as _iu
+                    _spec = _iu.spec_from_file_location(
+                        "_sovereign_rbac_enhanced", cand)
+                    _mod = _iu.module_from_spec(_spec)
+                    _spec.loader.exec_module(_mod)
+                    if not _mod.check_sovereign_permission(user, action):
+                        raise PermissionError(
+                            f"Sovereign RBAC denied action={action!r}")
+                    return True
+            logger.warning(
+                "Sovereign RBAC not configured (rbac_enhanced unavailable): "
+                "allowing action=%r by default", action)
+            return True
+        import rbac_enhanced as _rbac
+        if not _rbac.check_sovereign_permission(user, action):
+            raise PermissionError(
+                f"Sovereign RBAC denied action={action!r}")
+        return True
+    except PermissionError:
+        raise
+    except Exception as exc:
+        logger.warning("Sovereign RBAC check error, allowing by default: %s",
+                       exc)
+        return True
+
+
+def sovereign_entry_guarded(action="sovereign:execute"):
+    """Decorator applying the sovereign RBAC gate to entry points."""
+    import functools as _ft
+
+    def decorator(fn):
+        @_ft.wraps(fn)
+        def wrapper(*args, **kwargs):
+            _sovereign_check_entry_permission(
+                kwargs.get("user", args[0] if args else None),
+                action=action)
+            return fn(*args, **kwargs)
+        return wrapper
+    return decorator
+
+
+def run_reassembly_stage(sub_solutions, success_criteria=None,
+                         solution_attempts_by_sub=None, user=None):
+    """Stage 4/5 entry point with conflict-detection routing (Gap 7.3/7.4).
+
+    RBAC-gated (permissive default). Routes conflict → reassembly path via
+    problem_recomposition; clean inputs take the direct path. Never a silent
+    fallback: the result always reports ``path``.
+    """
+    _sovereign_check_entry_permission(user, action="sovereign:reassemble")
+    try:
+        from sovereign_solution_orchestration import (  # noqa: E402
+            orchestrate_stage4_stage5)
+    except ImportError:
+        import sys as _sys
+        _sys.path.insert(
+            0, os.path.dirname(os.path.abspath(__file__)))
+        from sovereign_solution_orchestration import (  # noqa: E402
+            orchestrate_stage4_stage5)
+    return orchestrate_stage4_stage5(
+        sub_solutions, success_criteria,
+        solution_attempts_by_sub=solution_attempts_by_sub)
+
+
+def resume_sovereign_run(workflow_id, db_path=None, user=None):
+    """Resume a sovereign run after restart (Critical Gaps).
+
+    Loads the persisted run via WorkflowRunStore and marks it ``resumed`` so
+    execution can continue. RBAC-gated (permissive default). Returns the
+    restored state or None when no checkpoint exists.
+    """
+    _sovereign_check_entry_permission(user, action="sovereign:resume")
+    try:
+        from workflow_persistence import WorkflowRunStore, resume_run  # noqa: E402
+    except ImportError:
+        import sys as _sys
+        _sys.path.insert(
+            0, os.path.dirname(os.path.abspath(__file__)))
+        from workflow_persistence import WorkflowRunStore, resume_run  # noqa: E402
+    store = WorkflowRunStore(db_path=db_path) if db_path else WorkflowRunStore()
+    return resume_run(store, workflow_id)

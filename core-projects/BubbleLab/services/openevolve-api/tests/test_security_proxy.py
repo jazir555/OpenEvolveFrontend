@@ -1,9 +1,10 @@
 """
 Tests for the BubbleLabs security proxy router.
 
-The proxy forwards ``/security/*`` to the ``:8001`` engine, preserving the
-upstream status code, headers and JSON body, and returns 502 when the engine is
-unreachable. The forwarding uses ``httpx.AsyncClient.request``; we monkeypatch
+The proxy is mounted at ``/api/security/*`` (see ``main.py``) and forwards to
+the ``:8001`` engine's ``/security/*`` surface, preserving the upstream status
+code, headers and JSON body, and returns 502 when the engine is unreachable.
+The forwarding uses ``httpx.AsyncClient.request``; we monkeypatch
 ``security_proxy.httpx_client`` so the tests are deterministic and do not
 require a live ``:8001`` service.
 
@@ -79,7 +80,7 @@ def test_security_get_forwards_status_and_body(client, monkeypatch):
         lambda: _FakeAsyncClient(resp_obj),
     )
 
-    resp = client.get("/security/api-keys", headers={"X-API-Key": "admin-key"})
+    resp = client.get("/api/security/api-keys", headers={"X-API-Key": "admin-key"})
     assert resp.status_code == 200
     assert resp.json() == {"keys": [{"id": "k1"}]}
 
@@ -92,7 +93,7 @@ def test_security_post_forwards_body_and_method(client, monkeypatch):
     )
 
     resp = client.post(
-        "/security/api-keys",
+        "/api/security/api-keys",
         json={"name": "ci", "role": "admin"},
         headers={"X-API-Key": "admin-key"},
     )
@@ -113,7 +114,7 @@ def test_security_delete_forwards_path(client, monkeypatch):
     )
 
     resp = client.delete(
-        "/security/api-keys/k2", headers={"X-API-Key": "admin-key"}
+        "/api/security/api-keys/k2", headers={"X-API-Key": "admin-key"}
     )
     assert resp.status_code == 204
     method, url, _ = fake.last_request
@@ -135,7 +136,7 @@ def test_security_forwards_api_key_header(client, monkeypatch):
         lambda: _CaptureClient(httpx.Response(200, json={})),
     )
 
-    client.get("/security/roles", headers={"X-API-Key": "abc"})
+    client.get("/api/security/roles", headers={"X-API-Key": "abc"})
     assert captured["headers"].get("X-API-Key") == "abc"
 
 
@@ -154,7 +155,7 @@ def test_security_forwards_authorization_header(client, monkeypatch):
     )
 
     client.get(
-        "/security/audit-logs",
+        "/api/security/audit-logs",
         headers={"Authorization": "Bearer tok", "X-API-Key": "abc"},
     )
     assert captured["headers"].get("Authorization") == "Bearer tok"
@@ -168,7 +169,7 @@ def test_security_unreachable_returns_502(client, monkeypatch):
         lambda: _FakeAsyncClient(None, raise_exc=httpx.ConnectError("refused")),
     )
 
-    resp = client.get("/security/api-keys", headers={"X-API-Key": "admin-key"})
+    resp = client.get("/api/security/api-keys", headers={"X-API-Key": "admin-key"})
     assert resp.status_code == 502
     assert resp.json()["detail"] == "OpenEvolve engine (security) unreachable"
 
@@ -180,7 +181,7 @@ def test_security_other_http_error_returns_502(client, monkeypatch):
         lambda: _FakeAsyncClient(None, raise_exc=httpx.ReadTimeout("boom")),
     )
 
-    resp = client.post("/security/roles", json={"name": "r"})
+    resp = client.post("/api/security/roles", json={"name": "r"})
     assert resp.status_code == 502
     assert "unreachable" in resp.json()["detail"]
 
@@ -188,5 +189,5 @@ def test_security_other_http_error_returns_502(client, monkeypatch):
 # ----------------------------- route registration ----------------------------- #
 def test_security_routes_registered(client):
     paths = {route.path for route in app.routes}
-    # Catch-all mounted under /security; FastAPI exposes the mounted prefix path.
-    assert any(p.startswith("/security") for p in paths)
+    # Catch-all mounted under /api/security; FastAPI exposes the mounted prefix path.
+    assert any(p.startswith("/api/security") for p in paths)

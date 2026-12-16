@@ -1444,6 +1444,22 @@ Last Round: {state.current_round}
             metrics.evaluations_per_round[3] = votes
             llm_calls += votes
 
+        # Fallback: when result objects are not attached (e.g. scores were
+        # recorded directly), count each completed/scored round as one
+        # evaluation so totals stay consistent with observed progress.
+        if not metrics.evaluations_per_round:
+            fallback_rounds = list(getattr(state, "rounds_completed", []) or [])
+            if not fallback_rounds:
+                if state.round1_normalized_score is not None:
+                    fallback_rounds.append(1)
+                if state.round2_normalized_score is not None:
+                    fallback_rounds.append(2)
+                if state.round3_normalized_score is not None:
+                    fallback_rounds.append(3)
+            for round_num in fallback_rounds:
+                metrics.evaluations_per_round.setdefault(round_num, 1)
+            llm_calls += len(metrics.evaluations_per_round)
+
         metrics.total_evaluations = sum(metrics.evaluations_per_round.values())
 
         # Cost estimate: only the LLM judge calls incur API cost (~$0.001 each)

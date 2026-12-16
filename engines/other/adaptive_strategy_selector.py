@@ -429,3 +429,100 @@ def get_adaptive_calculator() -> AdaptiveWeightCalculator:
         tracker = get_performance_tracker()
         _default_calculator = create_adaptive_calculator(tracker)
     return _default_calculator
+
+
+# --------------------------------------------------------------------------- #
+# Pipeline entry point (Gap 2.5): ML-driven/adaptive strategy selection
+# --------------------------------------------------------------------------- #
+_CANDIDATE_STRATEGIES = ("hierarchical", "semantic", "flow_based", "research")
+
+
+def _problem_characteristics(problem: Any) -> Dict[str, Any]:
+    """Extract numeric/categorical characteristics from a problem definition."""
+    chars: Dict[str, Any] = {"complexity": 0.0, "num_constraints": 0,
+                             "num_criteria": 0, "domain": ""}
+    try:
+        cs = getattr(problem, "complexity_score", None)
+        if cs is not None:
+            chars["complexity"] = float(
+                getattr(cs, "overall_complexity", cs if isinstance(cs, (int, float)) else 0.0) or 0.0
+            )
+    except Exception:
+        pass
+    try:
+        chars["num_constraints"] = len(getattr(problem, "constraints", []) or [])
+    except Exception:
+        pass
+    try:
+        chars["num_criteria"] = len(getattr(problem, "success_criteria", []) or [])
+    except Exception:
+        pass
+    try:
+        dc = getattr(problem, "domain_context", None)
+        chars["domain"] = str(getattr(dc, "domain", dc or ""))
+    except Exception:
+        pass
+    return chars
+
+
+def select_strategy_for_problem(
+    problem: Any,
+    enable_adaptive: bool = True,
+    tracker: Optional[StrategyPerformanceTracker] = None,
+) -> str:
+    """Select a decomposition strategy from problem characteristics + history.
+
+    Combines a deterministic characteristic-based prior (research-flavoured
+    problems route to ``research``; constraint-heavy/high-complexity to
+    ``hierarchical``) with historical performance data from
+    :class:`StrategyPerformanceTracker`: when history shows a clearly better
+    strategy (success rate margin >= 0.15 with confidence >= 0.4), history
+    wins. Returns a strategy name; never raises (falls back to heuristic).
+    """
+    try:
+        chars = _problem_characteristics(problem)
+    except Exception:
+        return "hierarchical"
+    domain = (chars.get("domain") or "").lower()
+    if any(k in domain for k in ("research", "science", "discovery", "explor")):
+        prior = "research"
+    elif chars["complexity"] >= 7.0 or chars["num_constraints"] >= 3:
+        prior = "hierarchical"
+    elif chars["num_criteria"] >= 4:
+        prior = "semantic"
+    else:
+        prior = "hierarchical"
+    if not enable_adaptive:
+        return prior
+    try:
+        trk = tracker or get_performance_tracker()
+        best, best_score = prior, -1.0
+        prior_score = -1.0
+        for name in _CANDIDATE_STRATEGIES:
+            try:
+                data = trk.strategies.get(name)
+                if data is None or data.total_attempts == 0:
+                    continue
+                score = 0.7 * data.success_rate + 0.3 * min(1.0, data.average_quality)
+                if name == prior:
+                    prior_score = score
+                if data.confidence >= 0.4 and score > best_score:
+                    best, best_score = name, score
+            except Exception:
+                continue
+        if best != prior and best_score >= 0.0 and (best_score - max(prior_score, 0.0)) >= 0.15:
+            return best
+    except Exception:
+        pass
+    return prior
+
+
+def health_check() -> Dict[str, Any]:
+    """Liveness probe for the adaptive strategy selector."""
+    try:
+        trk = get_performance_tracker()
+        return {"service": "adaptive_strategy_selector", "healthy": True,
+                "tracked_strategies": len(getattr(trk, "strategies", {}) or {})}
+    except Exception as exc:
+        return {"service": "adaptive_strategy_selector", "healthy": False,
+                "error": str(exc)}

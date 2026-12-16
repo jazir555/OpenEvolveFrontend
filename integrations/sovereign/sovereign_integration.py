@@ -24,18 +24,33 @@ except ImportError:
 from problem_analyzer import ProblemAnalyzer
 from decomposition_engine import DecompositionEngine
 from sovereign_gauntlets import GauntletSystem
-from sovereign_team_coordination import TeamCoordinator
-from sovereign_quality_assessment import QualityAssessor
+try:
+    from integrations.sovereign.sovereign_team_coordination import TeamCoordinator
+except ImportError:
+    from sovereign_team_coordination import TeamCoordinator
+try:
+    from integrations.sovereign.sovereign_quality_assessment import QualityAssessor
+except ImportError:
+    from sovereign_quality_assessment import QualityAssessor
 from sovereign_solution_orchestration import SolutionOrchestrator
-from sovereign_refinement import RefinementCoordinator
-from sovereign_knowledge_manager import KnowledgeManager
+try:
+    from integrations.sovereign.sovereign_refinement import RefinementCoordinator
+except ImportError:
+    from sovereign_refinement import RefinementCoordinator
+try:
+    from integrations.sovereign.sovereign_knowledge_manager import KnowledgeManager
+except ImportError:
+    from sovereign_knowledge_manager import KnowledgeManager
 from sovereign_data_models import (
     ProblemDefinition, DecompositionPlan, SubProblem, 
     SolutionAttempt, generate_id, SubProblemStatus
 )
 from sub_problem_solver import SubProblemSolver
 from sovereign_persistence import SovereignDatabase # Import SovereignDatabase
-from sovereign_reliability import ErrorHandler, ErrorSeverity, get_health_monitor # Import ErrorHandler and ErrorSeverity
+try:
+    from integrations.sovereign.sovereign_reliability import ErrorHandler, ErrorSeverity, get_health_monitor # Import ErrorHandler and ErrorSeverity
+except ImportError:
+    from sovereign_reliability import ErrorHandler, ErrorSeverity, get_health_monitor # Import ErrorHandler and ErrorSeverity
 from configuration_manager import config_manager # Import config_manager
 
 logger = logging.getLogger(__name__)

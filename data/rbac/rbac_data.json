@@ -733,6 +733,566 @@
       "details": {
         "tenant_id": "default"
       }
+    },
+    {
+      "log_id": "audit_25d4b7f17d2e524ae04b",
+      "user_id": "testkey",
+      "action": "CREATE_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:44:27.153745",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_8f5150fc00984391d58a",
+      "user_id": "testkey",
+      "action": "GET_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:44:27.163776",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_097687055048e685ca1f",
+      "user_id": "testkey",
+      "action": "UPDATE_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:44:27.185812",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_3ab6d85beb0ea6faadbf",
+      "user_id": "testkey",
+      "action": "DELETE_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:44:27.199844",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_75ae991fe454213c990e",
+      "user_id": "testkey",
+      "action": "CREATE_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:45:19.117071",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_06d2a730c3fd6dea60cc",
+      "user_id": "testkey",
+      "action": "LIST_TEAMS",
+      "resource_type": "team",
+      "resource_id": "*",
+      "success": true,
+      "timestamp": "2026-12-16T09:45:19.126290",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_12dbacb3d4ea3b012c84",
+      "user_id": "testkey",
+      "action": "GET_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:45:19.136812",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_0a1368763798be8c1440",
+      "user_id": "testkey",
+      "action": "UPDATE_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:45:19.152878",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_e6f1be109cbb41f29bda",
+      "user_id": "testkey",
+      "action": "GET_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:45:19.166229",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_777aae2f627376adc83f",
+      "user_id": "testkey",
+      "action": "DELETE_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:45:19.187648",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_49e221e177d45dde3770",
+      "user_id": "testkey",
+      "action": "CREATE_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:45:19.518748",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_1ca0663a69dba87283b0",
+      "user_id": "testkey",
+      "action": "GET_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:45:19.528811",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_a22392436715c78dfc0b",
+      "user_id": "testkey",
+      "action": "UPDATE_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:45:19.548893",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_d5bba69dfdb850ac06c8",
+      "user_id": "testkey",
+      "action": "DELETE_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:45:19.560027",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_e29c891d0bfcfbb2520c",
+      "user_id": "testkey",
+      "action": "RUN_WORKFLOW_EXTERNAL",
+      "resource_type": "workflow",
+      "resource_id": "552d387e-7a5a-4ce2-b037-65fdba809c06",
+      "success": true,
+      "timestamp": "2026-12-16T09:45:20.007419",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_146540d74563340895f7",
+      "user_id": "testkey",
+      "action": "GET_WORKFLOW",
+      "resource_type": "workflow",
+      "resource_id": "552d387e-7a5a-4ce2-b037-65fdba809c06",
+      "success": true,
+      "timestamp": "2026-12-16T09:45:20.015951",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_8a79fee092296dafd30e",
+      "user_id": "testkey",
+      "action": "CREATE_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:49:34.633423",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_31147a69e0618291a373",
+      "user_id": "testkey",
+      "action": "LIST_TEAMS",
+      "resource_type": "team",
+      "resource_id": "*",
+      "success": true,
+      "timestamp": "2026-12-16T09:49:34.644934",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_7e2bce5bd5a0713ffa65",
+      "user_id": "testkey",
+      "action": "GET_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:49:34.661104",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_63a60ee4c667b7e5f27b",
+      "user_id": "testkey",
+      "action": "UPDATE_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:49:34.682653",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_c2955adc0ebd5c642b2f",
+      "user_id": "testkey",
+      "action": "GET_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:49:34.698185",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_28e20178a6e36035df7c",
+      "user_id": "testkey",
+      "action": "DELETE_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:49:34.726694",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_26c645a2e0aa9ef9d8c4",
+      "user_id": "testkey",
+      "action": "CREATE_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:49:35.107496",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_6284e6cce54818e9a431",
+      "user_id": "testkey",
+      "action": "GET_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:49:35.119496",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_0b5da9488e37820735ae",
+      "user_id": "testkey",
+      "action": "UPDATE_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:49:35.144009",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_6073917d627ccea7a9bc",
+      "user_id": "testkey",
+      "action": "DELETE_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:49:35.154536",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_fae6755717119b5a2745",
+      "user_id": "testkey",
+      "action": "RUN_WORKFLOW_EXTERNAL",
+      "resource_type": "workflow",
+      "resource_id": "f0bbadda-49e7-4e5d-b934-4be0027c5b64",
+      "success": true,
+      "timestamp": "2026-12-16T09:49:35.586843",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_5d4fe1dfedbb170251fa",
+      "user_id": "testkey",
+      "action": "GET_WORKFLOW",
+      "resource_type": "workflow",
+      "resource_id": "f0bbadda-49e7-4e5d-b934-4be0027c5b64",
+      "success": true,
+      "timestamp": "2026-12-16T09:49:35.599370",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_0bfe66d78e973bb116c8",
+      "user_id": "testkey",
+      "action": "CREATE_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:52:01.066420",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_7d078e69daf8136911fe",
+      "user_id": "testkey",
+      "action": "LIST_TEAMS",
+      "resource_type": "team",
+      "resource_id": "*",
+      "success": true,
+      "timestamp": "2026-12-16T09:52:01.084938",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_d14b435b3a5e5f270df5",
+      "user_id": "testkey",
+      "action": "GET_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:52:01.112947",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_5f893db782636ff5f2b0",
+      "user_id": "testkey",
+      "action": "UPDATE_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:52:01.143996",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_4a7da939a54abd221a0a",
+      "user_id": "testkey",
+      "action": "GET_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:52:01.168009",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_6eb8b53a9a81dc170561",
+      "user_id": "testkey",
+      "action": "DELETE_TEAM",
+      "resource_type": "team",
+      "resource_id": "ext_team_blue",
+      "success": true,
+      "timestamp": "2026-12-16T09:52:01.210567",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_4e6e7846dfea1186802d",
+      "user_id": "testkey",
+      "action": "CREATE_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:52:01.929811",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_c0436f2b4ef89b1a1bd2",
+      "user_id": "testkey",
+      "action": "GET_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:52:01.950810",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_6a43624e047b06fa23a3",
+      "user_id": "testkey",
+      "action": "UPDATE_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:52:01.991336",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_5d89d8cb34f9fec63c9c",
+      "user_id": "testkey",
+      "action": "DELETE_GAUNTLET",
+      "resource_type": "gauntlet",
+      "resource_id": "ext_gauntlet_red",
+      "success": true,
+      "timestamp": "2026-12-16T09:52:02.060437",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_b66e9c8b0a87e8fcb1ca",
+      "user_id": "testkey",
+      "action": "RUN_WORKFLOW_EXTERNAL",
+      "resource_type": "workflow",
+      "resource_id": "2f125f1e-16a6-4ab0-bb5f-78e4cc741064",
+      "success": true,
+      "timestamp": "2026-12-16T09:52:02.807647",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
+    },
+    {
+      "log_id": "audit_d23155512013ae109624",
+      "user_id": "testkey",
+      "action": "GET_WORKFLOW",
+      "resource_type": "workflow",
+      "resource_id": "2f125f1e-16a6-4ab0-bb5f-78e4cc741064",
+      "success": true,
+      "timestamp": "2026-12-16T09:52:02.827169",
+      "ip_address": null,
+      "user_agent": null,
+      "details": {
+        "tenant_id": "default"
+      }
     }
   ]
 }

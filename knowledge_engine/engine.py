@@ -934,6 +934,50 @@ class KnowledgeEngine:
                     "knowledge_extraction": {}
                 }
 
+# ---------------------------------------------------------------------------
+# Layer-2 wiring (KNOWLEDGE_ENGINE_REQUIREMENTS §5.2/§7). Additive only: lazily
+# attaches artifact_adapter, pattern_miner, workflow_extractor, team_tracker,
+# collection_manager, embedding_orchestrator, and knowledge_api to
+# KnowledgeEngine instances. All imports are lazy + guarded so existing
+# behaviour/tests are unaffected when Layer-2 is unavailable.
+# ---------------------------------------------------------------------------
+
+def _layer2_ensure(self):  # type: ignore[no-redef]
+    try:
+        from knowledge_engine.layer2 import wire_into_engine
+    except ImportError:
+        try:
+            from .layer2 import wire_into_engine  # type: ignore
+        except ImportError:
+            return self
+    try:
+        return wire_into_engine(self)
+    except Exception:
+        return self
+
+
+def _layer2_stage6_extract(self, workflow_run):  # type: ignore[no-redef]
+    self = _layer2_ensure(self)
+    extractor = getattr(self, "workflow_extractor", None)
+    if extractor is None:
+        return {"result": "unavailable", "data": dict(workflow_run or {})}
+    try:
+        out = extractor.extract(dict(workflow_run or {}))
+        return {
+            "result": "processed",
+            "artifact_id": out.get("artifact_id"),
+            "stored_artifacts": out.get("stored_artifacts"),
+            "knowledge": out.get("knowledge"),
+            "data": dict(workflow_run or {}),
+        }
+    except Exception as exc:
+        return {"result": "error", "error": str(exc), "data": dict(workflow_run or {})}
+
+
+KnowledgeEngine.ensure_layer2 = _layer2_ensure  # type: ignore[attr-defined]
+KnowledgeEngine.stage6_extract = _layer2_stage6_extract  # type: ignore[attr-defined]
+
+
 # Example usage
 async def main():
     # NOTE: This requires API keys to be set up in `mcp_agent.secrets.yaml`

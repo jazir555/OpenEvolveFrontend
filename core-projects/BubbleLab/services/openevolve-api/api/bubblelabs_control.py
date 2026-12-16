@@ -1128,61 +1128,270 @@ async def ace_patterns(payload: Dict[str, Any] = Body(default_factory=dict)) -> 
 
 # ============================ Z3 ============================ #
 
+_Z3_AVAILABILITY: Optional[bool] = None
+
+
+def _z3_available() -> bool:
+    """True when the real ``z3`` solver package is importable (cached)."""
+    global _Z3_AVAILABILITY
+    if _Z3_AVAILABILITY is None:
+        try:
+            import z3  # noqa: F401
+
+            _Z3_AVAILABILITY = True
+        except ImportError:
+            _Z3_AVAILABILITY = False
+    return _Z3_AVAILABILITY
+
+
+@router.get("/z3/status", status_code=status.HTTP_200_OK)
+async def z3_status() -> Dict[str, Any]:
+    """Report whether the real Z3 solver backend is available."""
+    available = _z3_available()
+    return {
+        "success": True,
+        "available": available,
+        "backend": "z3-solver" if available else None,
+        "note": None
+        if available
+        else "z3-solver is not installed; /z3/solve and /z3/prove return 501.",
+        "recorded_solutions": len(_Z3_SOLUTIONS),
+        "recorded_proofs": len(_Z3_PROOFS),
+    }
+
+
+def _z3_unavailable_error(action: str) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        detail=(
+            f"Z3 {action} unavailable: the z3-solver backend is not installed "
+            "in this service. Install z3-solver to enable real solving."
+        ),
+    )
+
 
 @router.post("/z3/solve", status_code=status.HTTP_200_OK)
 async def z3_solve(payload: Dict[str, Any] = Body(default_factory=dict)) -> Dict[str, Any]:
-    """Accept a Z3 constraint-solving request and return a structured result.
+    """Solve constraints with the REAL Z3 solver when installed.
 
-    The solver itself is not bundled; we record the request and return a
-    deterministic, structured response describing the (placeholder) model.
+    Honest 501 (no fabricated sat/unsat verdict) when the backend is absent.
+    Supported constraint schema: a list of ``{"op": ">=", "left": "x",
+    "right": 0}`` numeric comparisons over integer variables declared in
+    ``variables``. Anything outside that schema yields 422, not a guess.
     """
+    if not _z3_available():
+        raise _z3_unavailable_error("solve")
     try:
-        solve_id = f"z3_{uuid.uuid4().hex[:12]}"
-        constraints = payload.get("constraints", []) or []
+        import z3 as _z3
+    except ImportError:  # pragma: no cover - raced uninstall
+        raise _z3_unavailable_error("solve")
+
+    try:
         variables = payload.get("variables", []) or []
-        result = {
-            "id": solve_id,
-            "status": "sat",
-            "satisfiable": True,
-            "variables": list(variables),
-            "constraint_count": len(constraints),
-            "model": {v: None for v in variables},
-            "note": "Z3 not bundled in API; request accepted and recorded.",
-            "created_at": _now_iso(),
+        constraints = payload.get("constraints", []) or []
+        if not isinstance(variables, list) or not all(
+            isinstance(v, str) for v in variables
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="'variables' must be a list of variable-name strings",
+            )
+        solver = _z3.Solver()
+        syms = {v: _z3.Int(v) for v in variables}
+        _ops = {
+            ">=": lambda a, b: a >= b,
+            "<=": lambda a, b: a <= b,
+            ">": lambda a, b: a > b,
+            "<": lambda a, b: a < b,
+            "==": lambda a, b: a == b,
+            "!=": lambda a, b: a != b,
         }
+        for index, constraint in enumerate(constraints):
+            if not isinstance(constraint, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Constraint #{index} must be an object",
+                )
+            op, left, right = (
+                constraint.get("op"),
+                constraint.get("left"),
+                constraint.get("right"),
+            )
+            if op not in _ops or not isinstance(left, str) or left not in syms:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=(
+                        f"Constraint #{index} unsupported: need "
+                        "{op, left variable, right number}; "
+                        f"got op={op!r} left={left!r}"
+                    ),
+                )
+            try:
+                right_val = int(right)
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Constraint #{index}: 'right' must be an integer",
+                )
+            solver.add(_ops[op](syms[left], right_val))
+
+        verdict = solver.check()
+        solve_id = f"z3_{uuid.uuid4().hex[:12]}"
+        if verdict == _z3.sat:
+            model = solver.model()
+            result = {
+                "id": solve_id,
+                "status": "sat",
+                "satisfiable": True,
+                "variables": list(variables),
+                "constraint_count": len(constraints),
+                "model": {
+                    v: (model[syms[v]].as_long() if model[syms[v]] is not None else None)
+                    for v in variables
+                },
+                "created_at": _now_iso(),
+            }
+        elif verdict == _z3.unsat:
+            result = {
+                "id": solve_id,
+                "status": "unsat",
+                "satisfiable": False,
+                "variables": list(variables),
+                "constraint_count": len(constraints),
+                "model": {},
+                "created_at": _now_iso(),
+            }
+        else:
+            result = {
+                "id": solve_id,
+                "status": "unknown",
+                "satisfiable": None,
+                "variables": list(variables),
+                "constraint_count": len(constraints),
+                "model": {},
+                "created_at": _now_iso(),
+            }
         _Z3_SOLUTIONS[solve_id] = result
-        logger.info("z3_solve_accepted", solve_id=solve_id, constraints=len(constraints))
-        return {"success": True, "status": "accepted", **result}
+        logger.info(
+            "z3_solve_completed",
+            solve_id=solve_id,
+            verdict=result["status"],
+            constraints=len(constraints),
+        )
+        return {"success": True, "status": "solved", "backend": "z3-solver", **result}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("z3_solve_failed", error=str(e), exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to accept Z3 solve request",
+            detail="Z3 solve failed",
         )
 
 
 @router.post("/z3/prove", status_code=status.HTTP_200_OK)
 async def z3_prove(payload: Dict[str, Any] = Body(default_factory=dict)) -> Dict[str, Any]:
-    """Accept a Z3 proof request and return a structured result."""
+    """Prove a goal with the REAL Z3 solver when installed.
+
+    Honest 501 when the backend is absent. The goal schema mirrors
+    ``/z3/solve`` constraints plus ``"goal"`` of the same comparison shape;
+    the endpoint reports ``proved: true`` only when ``constraints AND NOT
+    goal`` is unsatisfiable (a genuine proof), ``false`` when the negation
+    is satisfiable (a genuine counterexample exists).
+    """
+    if not _z3_available():
+        raise _z3_unavailable_error("prove")
     try:
+        import z3 as _z3
+    except ImportError:  # pragma: no cover - raced uninstall
+        raise _z3_unavailable_error("prove")
+
+    try:
+        variables = payload.get("variables", []) or []
+        constraints = payload.get("constraints", []) or []
+        goal = payload.get("goal", payload.get("claim", {}))
+        if not isinstance(goal, dict) or "op" not in goal:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="'goal' must be a constraint object {op, left, right}",
+            )
+        solver = _z3.Solver()
+        syms = {v: _z3.Int(v) for v in variables if isinstance(v, str)}
+        _ops = {
+            ">=": lambda a, b: a >= b,
+            "<=": lambda a, b: a <= b,
+            ">": lambda a, b: a > b,
+            "<": lambda a, b: a < b,
+            "==": lambda a, b: a == b,
+            "!=": lambda a, b: a != b,
+        }
+
+        def _add(spec: Dict[str, Any], index: Any) -> None:
+            op, left, right = spec.get("op"), spec.get("left"), spec.get("right")
+            if op not in _ops or not isinstance(left, str) or left not in syms:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Constraint {index!r} unsupported: {spec!r}",
+                )
+            try:
+                right_val = int(right)
+            except (TypeError, ValueError):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Constraint {index!r}: 'right' must be an integer",
+                )
+            solver.add(_ops[op](syms[left], right_val))
+
+        for index, constraint in enumerate(constraints):
+            if not isinstance(constraint, dict):
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=f"Constraint #{index} must be an object",
+                )
+            _add(constraint, index)
+        # Prove goal G from assumptions A by checking A AND NOT G.
+        g = goal
+        _neg = {
+            ">=": lambda a, b: a < b,
+            "<=": lambda a, b: a > b,
+            ">": lambda a, b: a <= b,
+            "<": lambda a, b: a >= b,
+            "==": lambda a, b: a != b,
+            "!=": lambda a, b: a == b,
+        }
+        if g.get("op") not in _neg or not isinstance(g.get("left"), str) or g["left"] not in syms:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail=f"Goal unsupported: {g!r}",
+            )
+        try:
+            right_val = int(g.get("right"))
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Goal 'right' must be an integer",
+            )
+        solver.add(_neg[g["op"]](syms[g["left"]], right_val))
+        verdict = solver.check()
+        proved = verdict == _z3.unsat  # no counterexample -> proved
         prove_id = f"z3p_{uuid.uuid4().hex[:12]}"
-        goal = payload.get("goal", payload.get("claim", ""))
         result = {
             "id": prove_id,
-            "status": "unknown",
-            "proved": None,
-            "goal": str(goal),
-            "note": "Z3 not bundled in API; proof request accepted and recorded.",
+            "status": "proved" if proved else "refuted",
+            "proved": proved,
+            "goal": goal,
             "created_at": _now_iso(),
         }
         _Z3_PROOFS[prove_id] = result
-        logger.info("z3_prove_accepted", prove_id=prove_id)
-        return {"success": True, "status": "accepted", **result}
+        logger.info("z3_prove_completed", prove_id=prove_id, proved=proved)
+        return {"success": True, "status": "completed", "backend": "z3-solver", **result}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error("z3_prove_failed", error=str(e), exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Failed to accept Z3 proof request",
+            detail="Z3 prove failed",
         )
 
 

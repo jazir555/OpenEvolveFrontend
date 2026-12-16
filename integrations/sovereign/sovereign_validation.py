@@ -9,8 +9,10 @@ from dataclasses import dataclass
 from datetime import datetime
 
 from sovereign_data_models import DecompositionPlan, ProblemDefinition
-from sovereign_integration import SovereignIntegrationOrchestrator
-
+try:
+    from integrations.sovereign.sovereign_integration import SovereignIntegrationOrchestrator
+except ImportError:
+    from sovereign_integration import SovereignIntegrationOrchestrator
 logger = logging.getLogger(__name__)
 
 # **LEAN INTEGRATION**: Real Lean client for formal verification

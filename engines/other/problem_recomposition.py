@@ -2427,3 +2427,88 @@ def create_solution_assembler(
     detector = ConflictDetector(openevolve_client)
     resolver = ConflictResolver(openevolve_client)
     return SolutionAssembler(detector, resolver, openevolve_client)
+
+
+# --------------------------------------------------------------------------- #
+# Conflict-detection routing for Stage 4/5 (Gap 7.3/7.4)
+# --------------------------------------------------------------------------- #
+def detect_conflicts_for_routing(sub_solutions, solution_attempts_by_sub=None):
+    """Detect conflicts across sub-solutions for orchestration routing.
+
+    Returns a list of conflict dicts (``type``/``sub_problem_id``/
+    ``severity``/``description``). Uses :class:`ConflictDetector` when
+    available, plus a deterministic duplicate-content rule. Never raises.
+    """
+    conflicts = []
+    try:
+        detector = ConflictDetector(None)
+        if hasattr(detector, "detect_conflicts"):
+            try:
+                found = detector.detect_conflicts(sub_solutions or [])
+                for c in found or []:
+                    if isinstance(c, dict):
+                        conflicts.append(c)
+                    else:
+                        conflicts.append({
+                            "type": getattr(c, "conflict_type", "conflict"),
+                            "sub_problem_id": ",".join(
+                                getattr(c, "solution_ids", []) or []),
+                            "severity": getattr(c, "severity", "medium"),
+                            "description": getattr(c, "description", str(c)),
+                        })
+            except Exception:
+                pass
+    except Exception:
+        pass
+    try:  # deterministic duplicate-content rule
+        seen = {}
+        for s in sub_solutions or []:
+            key = str(getattr(s, "sub_problem_id", getattr(s, "id", "")))
+            content = str(getattr(s, "solution_content",
+                                  getattr(s, "final_content", "")) or "")
+            if key in seen and seen[key] != content and content:
+                conflicts.append({"type": "content-conflict",
+                                  "sub_problem_id": key, "severity": "high",
+                                  "description": f"Conflicting contents for {key}"})
+            seen.setdefault(key, content)
+    except Exception:
+        pass
+    return conflicts
+
+
+def reassemble_with_conflicts(sub_solutions, conflicts,
+                              solution_attempts_by_sub=None,
+                              openevolve_client=None):
+    """Reassembly path: resolve conflicts then assemble (Gap 7.3/7.4).
+
+    Conflict → reassembly routing (never a silent fallback): conflicts are
+    resolved with :class:`ConflictResolver`, then the surviving solutions are
+    assembled with :class:`SolutionAssembler`. Returns a result dict with
+    ``reassembled=True``, ``resolved_conflicts`` and the assembled solution
+    payload. Never raises — failures are reported in the result dict.
+    """
+    conflicts = list(conflicts or [])
+    try:
+        resolver = ConflictResolver(openevolve_client)
+        resolutions = []
+        if hasattr(resolver, "resolve_conflicts"):
+            try:
+                resolutions = resolver.resolve_conflicts(
+                    sub_solutions or [], conflicts) or []
+            except Exception:
+                resolutions = []
+        assembler = SolutionAssembler(
+            ConflictDetector(openevolve_client), resolver, openevolve_client)
+        assembled = None
+        if hasattr(assembler, "assemble_solution"):
+            try:
+                assembled = assembler.assemble_solution(sub_solutions or [])
+            except Exception as exc:
+                assembled = {"error": str(exc)}
+        return {"reassembled": True,
+                "resolved_conflicts": len(conflicts),
+                "resolutions": resolutions if isinstance(resolutions, list)
+                else [resolutions],
+                "assembled": assembled, "conflicts": conflicts}
+    except Exception as exc:
+        return {"reassembled": False, "reason": str(exc), "conflicts": conflicts}

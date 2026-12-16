@@ -1,140 +1,194 @@
 """
 OpenEvolve Domain module
-Re-exports domain optimizers from core-projects for unified interface
+Re-exports domain optimizers from core-projects for unified interface.
+
+Packaging note: the real implementation lives in
+``core-projects/openevolve/openevolve/domain``. This shim extends ``__path__``
+to that directory (package import, no ``sys.path`` mutation) and executes the
+core ``__init__`` inside this module so relative imports (``..unified``,
+``.base``) resolve correctly. Falls back to lightweight local implementations
+with the documented base API if core is unavailable.
 """
+from __future__ import annotations
+
 import sys
 from pathlib import Path
 import importlib.util
+from pkgutil import extend_path
 
-# Add core-projects to Python path if not already there
-# From __init__.py: domain -> openevolve -> Frontend -> core-projects/openevolve
-core_projects_path = Path(__file__).parent.parent.parent / "core-projects" / "openevolve"
-if str(core_projects_path) not in sys.path:
-    sys.path.insert(0, str(core_projects_path))
+__path__ = extend_path(__path__, __name__)
 
-# Import and re-export all domain optimizers and utilities from core-projects
-try:
-    # Import the core-projects domain module directly by file path to avoid circular import
-    domain_module_path = core_projects_path / "openevolve" / "domain" / "__init__.py"
+_core_domain_dir = (
+    Path(__file__).resolve().parents[2]
+    / "core-projects"
+    / "openevolve"
+    / "openevolve"
+    / "domain"
+)
+if _core_domain_dir.is_dir() and str(_core_domain_dir) not in __path__:
+    __path__.append(str(_core_domain_dir))
 
-    spec = importlib.util.spec_from_file_location("openevolve_core_domain", domain_module_path)
-    if spec and spec.loader:
-        domain_module = importlib.util.module_from_spec(spec)
-        sys.modules['openevolve_core_domain'] = domain_module
-        spec.loader.exec_module(domain_module)
+_core_init = _core_domain_dir / "__init__.py"
 
-        # Extract all the classes and functions we need
-        FinanceOptimizer = domain_module.FinanceOptimizer
-        TradingOptimizer = domain_module.TradingOptimizer
-        ScienceOptimizer = domain_module.ScienceOptimizer
-        EngineeringOptimizer = domain_module.EngineeringOptimizer
-        PharmaOptimizer = domain_module.PharmaOptimizer
-        WebDesignOptimizer = domain_module.WebDesignOptimizer
-        DomainOptimizer = domain_module.DomainOptimizer
-        detect_domain = domain_module.detect_domain
-        get_optimizer = domain_module.get_optimizer
-        optimize_by_domain = domain_module.optimize_by_domain
-        optimize_multi_domain = domain_module.optimize_multi_domain
-        EvolutionMode = domain_module.EvolutionMode
-        DomainType = domain_module.DomainType
+_loaded = False
+if _core_init.is_file():
+    try:
+        _spec = importlib.util.spec_from_file_location(
+            __name__, _core_init, submodule_search_locations=list(__path__)
+        )
+        if _spec is not None and _spec.loader is not None:
+            _current = sys.modules.get(__name__)
+            if _current is not None:
+                _spec.loader.exec_module(_current)
+                _loaded = True
+    except Exception:
+        _loaded = False
 
-        __all__ = [
-            'FinanceOptimizer',
-            'TradingOptimizer',
-            'ScienceOptimizer',
-            'EngineeringOptimizer',
-            'PharmaOptimizer',
-            'WebDesignOptimizer',
-            'DomainOptimizer',
-            'detect_domain',
-            'get_optimizer',
-            'optimize_by_domain',
-            'optimize_multi_domain',
-            'EvolutionMode',
-            'DomainType',
-        ]
-    else:
-        raise ImportError("Could not load core-projects domain module")
-except (ImportError, AttributeError) as e:
-    # If core-projects not available, provide stubs
-    import warnings
-    warnings.warn(f"Core projects not available: {e}")
+if not _loaded:
+    # Fallback: minimal local implementations with the documented base API
+    # (docs/knowledge_engine/DOMAIN_OPTIMIZERS.md:904-917).
+    from typing import Any, Dict, List, Optional
+    from ..unified.config import UnifiedEvolutionConfig
 
     class DomainOptimizer:
-        """Domain optimizer base class (stub)."""
+        """Domain optimizer base class (fallback)."""
+
+        domain_name: str = "general"
+
         def __init__(self, sub_domain: str = "general"):
             self.sub_domain = sub_domain
+            self.sub_domain_configs: Dict[str, UnifiedEvolutionConfig] = {}
+            self.config = self.get_default_config()
+
+        def get_default_config(self) -> UnifiedEvolutionConfig:
+            return UnifiedEvolutionConfig()
+
+        def get_recommended_system(self) -> str:
+            return "openevolve"
+
+        def get_recommended_mode(self) -> str:
+            return "standard"
+
+        def get_domain_metrics(self) -> List[str]:
+            return ["fitness"]
+
+        def evaluate_solution(
+            self,
+            solution: str,
+            problem: str,
+            constraints: Optional[Dict[str, Any]] = None,
+        ) -> Dict[str, float]:
+            return {"fitness": 0.5}
+
+        async def optimize(
+            self,
+            problem: str,
+            constraints: Optional[Dict[str, Any]] = None,
+            **kwargs: Any,
+        ) -> Dict[str, Any]:
+            return {
+                "best_solution": None,
+                "domain": self.domain_name,
+                "sub_domain": self.sub_domain,
+                "success": False,
+                "reason": "core-projects domain implementation unavailable",
+            }
+
+        def get_sub_domain_config(
+            self, sub_domain: str
+        ) -> UnifiedEvolutionConfig:
+            if sub_domain in self.sub_domain_configs:
+                return self.sub_domain_configs[sub_domain]
+            return self.get_default_config()
+
+        def list_sub_domains(self) -> List[str]:
+            return list(self.sub_domain_configs.keys()) or ["general"]
 
     class FinanceOptimizer(DomainOptimizer):
-        """Finance domain optimizer (stub)."""
-        pass
+        domain_name = "finance"
 
     class TradingOptimizer(DomainOptimizer):
-        """Trading domain optimizer (stub)."""
-        pass
+        domain_name = "trading"
 
     class ScienceOptimizer(DomainOptimizer):
-        """Science domain optimizer (stub)."""
-        pass
+        domain_name = "science"
 
     class EngineeringOptimizer(DomainOptimizer):
-        """Engineering domain optimizer (stub)."""
-        pass
+        domain_name = "engineering"
 
     class PharmaOptimizer(DomainOptimizer):
-        """Pharma domain optimizer (stub)."""
-        pass
+        domain_name = "pharma"
 
     class WebDesignOptimizer(DomainOptimizer):
-        """Web design domain optimizer (stub)."""
-        pass
+        domain_name = "web_design"
 
     def detect_domain(problem_description: str) -> str:
-        """Detect domain from problem description (stub)."""
         return "general"
 
-    def get_optimizer(domain: str, sub_domain: str = "general") -> DomainOptimizer:
-        """Get optimizer for domain (stub)."""
+    def get_optimizer(
+        domain: str, sub_domain: str = "general"
+    ) -> DomainOptimizer:
         return DomainOptimizer(sub_domain)
 
-    async def optimize_by_domain(problem: str, domain: str = None, sub_domain: str = "general", constraints: dict = None, **kwargs):
-        """Optimize using domain-specific configuration (stub)."""
+    async def optimize_by_domain(
+        problem: str,
+        domain: str | None = None,
+        sub_domain: str = "general",
+        constraints: dict | None = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
         return {}
 
-    async def optimize_multi_domain(problem: str, domains: list, sub_domain: str = "general", constraints: dict = None, **kwargs):
-        """Optimize for multiple domains (stub)."""
+    async def optimize_multi_domain(
+        problem: str,
+        domains: list,
+        sub_domain: str = "general",
+        constraints: dict | None = None,
+        **kwargs: Any,
+    ) -> Dict[str, Any]:
         return {}
 
-    # Stub enums
-    class EvolutionMode:
-        STANDARD = "standard"
-        PES = "pes"
-        QD = "qd"
-        MO = "mo"
-        ADVERSARIAL = "adversarial"
+    try:
+        from ..unified.config import EvolutionMode, DomainType
+    except Exception:  # pragma: no cover - enum fallback
+        class EvolutionMode:  # type: ignore[no-redef]
+            STANDARD = "standard"
+            PES = "pes"
+            QD = "qd"
+            MO = "mo"
+            ADVERSARIAL = "adversarial"
 
-    class DomainType:
-        GENERAL = "general"
-        FINANCE = "finance"
-        TRADING = "trading"
-        SCIENCE = "science"
-        ENGINEERING = "engineering"
-        PHARMA = "pharma"
-        WEB = "web"
-        WEB_DESIGN = "web_design"
+        class DomainType:  # type: ignore[no-redef]
+            GENERAL = "general"
+            FINANCE = "finance"
+            TRADING = "trading"
+            SCIENCE = "science"
+            ENGINEERING = "engineering"
+            PHARMA = "pharma"
+            WEB = "web"
+            WEB_DESIGN = "web_design"
 
     __all__ = [
-        'FinanceOptimizer',
-        'TradingOptimizer',
-        'ScienceOptimizer',
-        'EngineeringOptimizer',
-        'PharmaOptimizer',
-        'WebDesignOptimizer',
-        'DomainOptimizer',
-        'detect_domain',
-        'get_optimizer',
-        'optimize_by_domain',
-        'optimize_multi_domain',
-        'EvolutionMode',
-        'DomainType',
+        "FinanceOptimizer",
+        "TradingOptimizer",
+        "ScienceOptimizer",
+        "EngineeringOptimizer",
+        "PharmaOptimizer",
+        "WebDesignOptimizer",
+        "DomainOptimizer",
+        "detect_domain",
+        "get_optimizer",
+        "optimize_by_domain",
+        "optimize_multi_domain",
+        "EvolutionMode",
+        "DomainType",
     ]
+
+try:
+    del _spec, _current  # type: ignore[name-defined]
+except Exception:
+    pass
+try:
+    del _core_init, _core_domain_dir, _loaded
+except Exception:
+    pass
