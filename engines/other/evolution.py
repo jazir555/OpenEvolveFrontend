@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from ui_shim import ui as st
+import random
 import time
 import tempfile
 import os
@@ -960,6 +961,65 @@ class EvolutionEngine:
     def run_evolution(self, *args, **kwargs):
         """Bridge to run_evolution_loop for compatibility."""
         return run_evolution_loop(*args, **kwargs)
+
+    def run(self, objective: str = "maximize", fitness_func=None, **kwargs) -> Dict[str, Any]:
+        """Simple vector-genome GA run (population/generations from config).
+
+        Returns {"best_individual": {"genome": [...], "fitness": float}, ...}.
+        """
+        params = getattr(self.config, "parameters", {}) or {}
+        if not isinstance(params, dict):
+            params = {}
+        population_size = int(kwargs.get("population_size", params.get("population_size", 50)))
+        generations = int(kwargs.get("generations", params.get("generations", 10)))
+        crossover_rate = float(params.get("crossover_rate", 0.8))
+        mutation_rate = float(params.get("mutation_rate", 0.1))
+        dimensions = int(kwargs.get("dimensions", params.get("dimensions", 5)))
+        fitness_func = fitness_func or kwargs.get("fitness_function") or (lambda x: sum(x))
+        maximize = str(objective).lower() != "minimize"
+        rng = random.Random(kwargs.get("seed"))
+
+        def _score(genome):
+            val = float(fitness_func(list(genome)))
+            return val if maximize else -val
+
+        population = [
+            {"genome": [rng.uniform(-1, 1) for _ in range(dimensions)], "fitness": None}
+            for _ in range(population_size)
+        ]
+        for ind in population:
+            ind["fitness"] = _score(ind["genome"])
+        selector = SelectionOperator()
+        crossover = CrossoverOperator(rng=rng)
+        mutation = MutationOperator(sigma=0.1, rng=rng)
+        best = max(population, key=lambda i: i["fitness"])
+        for _gen in range(generations):
+            parents = selector.select(population, size=population_size)
+            offspring = []
+            for i in range(0, population_size - 1, 2):
+                p1, p2 = parents[i], parents[i + 1]
+                if rng.random() < crossover_rate:
+                    children = [crossover.crossover(p1, p2), crossover.crossover(p2, p1)]
+                else:
+                    children = [dict(p1), dict(p2)]
+                for child in children:
+                    if rng.random() < mutation_rate:
+                        child = mutation.mutate(child)
+                    child["fitness"] = _score(child["genome"])
+                    offspring.append(child)
+            if population_size % 2:
+                offspring.append(dict(parents[-1]))
+            population = offspring[:population_size]
+            gen_best = max(population, key=lambda i: i["fitness"])
+            if gen_best["fitness"] > best["fitness"]:
+                best = gen_best
+        return {
+            "best_individual": {"genome": list(best["genome"]), "fitness": best["fitness"]},
+            "best_fitness": best["fitness"],
+            "generations": generations,
+            "population_size": population_size,
+            "objective": objective,
+        }
 
 
 def _run_problem_decomposition_enhanced(
@@ -4644,13 +4704,90 @@ def get_z3_evolution_capabilities() -> Dict[str, Any]:
 
 
 class MutationOperator:
-    """Stub class for MutationOperator."""
-    pass
+    """Gaussian (or uniform) mutation over numeric genome vectors."""
+
+    def __init__(self, method: str = "gaussian", sigma: float = 0.1, rng: Optional[random.Random] = None):
+        self.method = method
+        self.sigma = sigma
+        self.rng = rng or random.Random()
+
+    def mutate(self, individual):
+        def _mutate_genome(genome):
+            out = []
+            for g in genome:
+                if isinstance(g, (int, float)):
+                    if self.method == "gaussian":
+                        out.append(g + self.rng.gauss(0, self.sigma))
+                    else:
+                        out.append(g + self.rng.uniform(-self.sigma, self.sigma))
+                else:
+                    out.append(g)
+            return out
+
+        if isinstance(individual, dict):
+            mutated = dict(individual)
+            mutated["genome"] = _mutate_genome(list(individual.get("genome", [])))
+            mutated.pop("fitness", None)
+            return mutated
+        genome = getattr(individual, "genome", None)
+        if genome is not None:
+            individual.genome = _mutate_genome(list(genome))
+            return individual
+        return individual
 
 class CrossoverOperator:
-    """Stub class for CrossoverOperator."""
-    pass
+    """Simulated-binary-style crossover over numeric genome vectors."""
+
+    def __init__(self, method: str = "simulated_binary", rng: Optional[random.Random] = None):
+        self.method = method
+        self.rng = rng or random.Random()
+
+    def crossover(self, parent1, parent2):
+        g1 = list(parent1.get("genome", [])) if isinstance(parent1, dict) else list(getattr(parent1, "genome", []))
+        g2 = list(parent2.get("genome", [])) if isinstance(parent2, dict) else list(getattr(parent2, "genome", []))
+        child = []
+        for a, b in zip(g1, g2):
+            if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+                mid = (a + b) / 2.0
+                spread = abs(a - b) / 2.0
+                child.append(mid + self.rng.uniform(-spread, spread) if spread else mid)
+            else:
+                child.append(self.rng.choice([a, b]))
+        if isinstance(parent1, dict):
+            offspring = dict(parent1)
+            offspring["genome"] = child
+            offspring.pop("fitness", None)
+            return offspring
+        offspring = parent1
+        offspring.genome = child
+        return offspring
 
 class SelectionOperator:
-    """Stub class for SelectionOperator."""
-    pass
+    """Tournament / roulette selection over fitness-scored individuals."""
+
+    def __init__(self, method: str = "tournament", tournament_size: int = 5,
+                 rng: Optional[random.Random] = None):
+        self.method = method
+        self.tournament_size = max(1, int(tournament_size))
+        self.rng = rng or random.Random()
+
+    @staticmethod
+    def _fitness(ind) -> float:
+        if isinstance(ind, dict):
+            val = ind.get("fitness")
+        else:
+            val = getattr(ind, "fitness", None)
+        return float(val) if isinstance(val, (int, float)) else 0.0
+
+    def select(self, population, size: int = 10):
+        pop = list(population)
+        if not pop:
+            return []
+        selected = []
+        for _ in range(size):
+            if self.method == "tournament" and len(pop) > 1:
+                contenders = [self.rng.choice(pop) for _ in range(min(self.tournament_size, len(pop)))]
+                selected.append(max(contenders, key=self._fitness))
+            else:
+                selected.append(max(pop, key=self._fitness))
+        return selected

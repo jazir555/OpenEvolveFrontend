@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import logging
 import inspect
 from typing import List, Optional, Dict, Any, Union
@@ -174,8 +175,15 @@ class TeamManager:
             team_dict['members'] = [member.__dict__ for member in team.members]
             data[name] = team_dict
 
-        with open(self.teams_file, "w") as f:
-            json.dump(data, f, indent=4)
+        # Atomic write: concurrent saves must not truncate the store.
+        from enum import Enum as _Enum
+        _tmp = f"{self.teams_file}.tmp-{os.getpid()}-{threading.get_ident()}"
+        with open(_tmp, "w") as f:
+            json.dump(data, f, indent=4,
+                      default=lambda o: o.value if isinstance(o, _Enum) else str(o))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(_tmp, self.teams_file)
 
     def create_team(
         self,

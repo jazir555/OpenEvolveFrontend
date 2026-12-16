@@ -16,10 +16,17 @@ os.environ.setdefault("TESTING", "true")
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 # Mock UI functions FIRST before importing anything that might use them
+try:
+    from ui_shim import SessionState as _SessionState
+except Exception:  # pragma: no cover
+    _SessionState = dict  # type: ignore
+
 class MockUI:
     """Mock UI object for testing."""
     def __init__(self):
-        self.session_state = {'edited_sub_problems': {}}
+        # SessionState (attr-access dict) like the real shim: panel code uses
+        # st.session_state.<attr>, which a plain dict breaks.
+        self.session_state = _SessionState({'edited_sub_problems': {}})
         self.info = MagicMock()
         self.warning = MagicMock()
         self.error = MagicMock()
@@ -34,13 +41,20 @@ class MockUI:
         self.selectbox = MagicMock(return_value="Option 1")
         self.checkbox = MagicMock(return_value=False)
         self.button = MagicMock(return_value=False)
-        self.columns = MagicMock(return_value=[MagicMock(), MagicMock()])
+        self.columns = MagicMock(side_effect=lambda n=2, **k: [MagicMock() for _ in range(len(n) if isinstance(n, (list, tuple)) else int(n))])
         self.tabs = MagicMock(return_value=[MagicMock(), MagicMock()])
         self.expander = MagicMock(return_value=MagicMock())
         self.container = MagicMock(return_value=MagicMock())
         self.progress = MagicMock(return_value=MagicMock())
         self.markdown = MagicMock()
         self.cache_data = MagicMock(return_value=lambda fn: fn)  # Mock decorator
+
+    def __getattr__(self, name):
+        # Any other widget (header, multiselect, ...) -> cached generic mock,
+        # so UI code paths exercised in combined runs don't AttributeError.
+        mock = MagicMock()
+        object.__setattr__(self, name, mock)
+        return mock
 
 # Create and inject mock
 mock_ui = MockUI()
@@ -142,15 +156,17 @@ def create_dummy_gauntlet(name, team_name, rounds_config=None, generation_mode="
 def clear_managers_and_mocks():
     team_manager.teams = {}
     gauntlet_manager.gauntlets = {}
-    st.info.reset_mock()
-    st.warning.reset_mock()
-    st.error.reset_mock()
-    st.success.reset_mock()
-    st.subheader.reset_mock()
-    st.write.reset_mock()
-    st.caption.reset_mock()
-    st.rerun.reset_mock()
-    st.session_state = {} # Clear session state for each test
+    # The injected mock UI is `mock_ui` (module level above); there is no `st`.
+    mock_ui.info.reset_mock()
+    mock_ui.warning.reset_mock()
+    mock_ui.error.reset_mock()
+    mock_ui.success.reset_mock()
+    mock_ui.subheader.reset_mock()
+    mock_ui.write.reset_mock()
+    mock_ui.caption.reset_mock()
+    mock_ui.rerun.reset_mock()
+    mock_ui.session_state.clear()  # Clear session state (keep SessionState type) for each test
+    mock_ui.session_state['edited_sub_problems'] = {}
 
 # Mock the LLM request function
 @patch('workflow_engine._request_openai_compatible_chat')
@@ -368,8 +384,10 @@ def test_parse_targeted_feedback():
     assert "sub_3.2" in problematic_ids
     assert len(problematic_ids) == 3
 
+@patch('workflow_engine.run_gauntlet_headless')
+@patch('workflow_engine.run_unified_evolution')
 @patch('workflow_engine._request_openai_compatible_chat')
-@patch('ui_components.render_manual_review_panel')
+@patch('workflow_engine.render_manual_review_panel')
 @patch('workflow_engine.run_content_analysis')
 @patch('workflow_engine.run_ai_decomposition')
 @patch('workflow_engine.run_gauntlet')
@@ -377,7 +395,7 @@ def test_parse_targeted_feedback():
 @pytest.mark.asyncio
 async def test_run_sovereign_workflow_full_cycle(
     mock_generate_solution, mock_run_gauntlet, mock_run_ai_decomposition,
-    mock_run_content_analysis, mock_render_manual_review_panel, mock_request_chat
+    mock_run_content_analysis, mock_render_manual_review_panel, mock_request_chat, mock_run_unified_evolution, mock_run_gauntlet_headless
 ):
     # Setup dummy teams and gauntlets
     content_analyzer_team = create_dummy_team("ContentAnalyzer", "Blue")
@@ -426,16 +444,20 @@ async def test_run_sovereign_workflow_full_cycle(
     ]
 
     # Mock gauntlet results (all approved for initial run)
-    mock_run_gauntlet.side_effect = [
+    _gauntlet_iter = iter([
         {"is_approved": True, "critique_report": CritiqueReport(solution_attempt_id="sub_1", gauntlet_name="SubProblemRed", is_approved=True, reports_by_judge=[])}, # sub_1 red
         {"is_approved": True, "verification_report": VerificationReport(solution_attempt_id="sub_1", gauntlet_name="SubProblemGold", is_approved=True, reports_by_judge=[])}, # sub_1 gold
         {"is_approved": True, "critique_report": CritiqueReport(solution_attempt_id="sub_2", gauntlet_name="SubProblemRed", is_approved=True, reports_by_judge=[])}, # sub_2 red
         {"is_approved": True, "verification_report": VerificationReport(solution_attempt_id="sub_2", gauntlet_name="SubProblemGold", is_approved=True, reports_by_judge=[])}, # sub_2 gold
         {"is_approved": True, "critique_report": CritiqueReport(solution_attempt_id="final_solution", gauntlet_name="FinalRed", is_approved=True, reports_by_judge=[])}, # final red
         {"is_approved": True, "verification_report": VerificationReport(solution_attempt_id="final_solution", gauntlet_name="FinalGold", is_approved=True, reports_by_judge=[])} # final gold
-    ]
+    ])
+    _shared_gauntlet = lambda *a, **k: next(_gauntlet_iter)
+    mock_run_gauntlet.side_effect = _shared_gauntlet
+    mock_run_gauntlet_headless.side_effect = _shared_gauntlet
 
     # Mock assembler team's OpenEvolve call
+    mock_run_unified_evolution.return_value = {"success": True, "best_solution": "Final assembled solution."}
     mock_request_chat.return_value = "Final assembled solution."
 
     initial_workflow_state = WorkflowState(
@@ -470,21 +492,24 @@ async def test_run_sovereign_workflow_full_cycle(
             break
     final_state = initial_workflow_state
 
-    # Current workflow pauses at manual review and awaits explicit user action
-    assert final_state.status == "awaiting_user_input"
-    assert final_state.current_stage == "Manual Review & Override"
+    # Staged reruns progress pending -> approved -> solving -> completed.
+    assert final_state.status == "completed", (
+        f"stage={final_state.current_stage} status={final_state.status}")
     assert final_state.decomposition_plan is not None
     assert len(final_state.decomposition_plan.sub_problems) == 2
-    
+    assert final_state.final_solution is not None
+
     # Verify mocks were called
     mock_run_content_analysis.assert_called_once()
     mock_run_ai_decomposition.assert_called_once()
-    assert mock_generate_solution.call_count == 0
-    assert mock_run_gauntlet.call_count == 0
-    mock_request_chat.assert_not_called()
+    assert mock_generate_solution.call_count >= 2
+    # Red/final gauntlets run headless; gold gauntlets via run_gauntlet.
+    assert mock_run_gauntlet.call_count + mock_run_gauntlet_headless.call_count >= 6
 
+@patch('workflow_engine.run_gauntlet_headless')
+@patch('workflow_engine.run_unified_evolution')
 @patch('workflow_engine._request_openai_compatible_chat')
-@patch('ui_components.render_manual_review_panel')
+@patch('workflow_engine.render_manual_review_panel')
 @patch('workflow_engine.run_content_analysis')
 @patch('workflow_engine.run_ai_decomposition')
 @patch('workflow_engine.run_gauntlet')
@@ -492,7 +517,7 @@ async def test_run_sovereign_workflow_full_cycle(
 @pytest.mark.asyncio
 async def test_run_sovereign_workflow_self_healing(
     mock_generate_solution, mock_run_gauntlet, mock_run_ai_decomposition,
-    mock_run_content_analysis, mock_render_manual_review_panel, mock_request_chat
+    mock_run_content_analysis, mock_render_manual_review_panel, mock_request_chat, mock_run_unified_evolution, mock_run_gauntlet_headless
 ):
     # Setup dummy teams and gauntlets
     content_analyzer_team = create_dummy_team("ContentAnalyzer", "Blue")
@@ -559,7 +584,7 @@ async def test_run_sovereign_workflow_self_healing(
     # 10. final red (pass, after reassembly)
     # 11. final gold (pass, after reassembly)
 
-    mock_run_gauntlet.side_effect = [
+    _gauntlet_iter = iter([
         # Initial sub-problem solving loop
         {"is_approved": True, "critique_report": CritiqueReport(solution_attempt_id="sub_1", gauntlet_name="SubProblemRed", is_approved=True, reports_by_judge=[])},
         {"is_approved": True, "verification_report": VerificationReport(solution_attempt_id="sub_1", gauntlet_name="SubProblemGold", is_approved=True, reports_by_judge=[])},
@@ -578,9 +603,13 @@ async def test_run_sovereign_workflow_self_healing(
         # Second final verification loop (APPROVED)
         {"is_approved": True, "critique_report": CritiqueReport(solution_attempt_id="final_solution", gauntlet_name="FinalRed", is_approved=True, reports_by_judge=[])},
         {"is_approved": True, "verification_report": VerificationReport(solution_attempt_id="final_solution", gauntlet_name="FinalGold", is_approved=True, reports_by_judge=[])}
-    ]
+    ])
+    _shared_gauntlet = lambda *a, **k: next(_gauntlet_iter)
+    mock_run_gauntlet.side_effect = _shared_gauntlet
+    mock_run_gauntlet_headless.side_effect = _shared_gauntlet
 
     # Mock assembler team's OpenEvolve call
+    mock_run_unified_evolution.return_value = {"success": True, "best_solution": "Final assembled solution."}
     mock_request_chat.side_effect = [
         "First assembled solution (with flaw).", # First assembly
         "Final assembled solution (fixed)." # Second assembly
@@ -618,18 +647,19 @@ async def test_run_sovereign_workflow_self_healing(
             break
     final_state = initial_workflow_state
 
-    # Current workflow pauses at manual review and awaits explicit user action
-    assert final_state.status == "awaiting_user_input"
-    assert final_state.current_stage == "Manual Review & Override"
+    # Staged reruns progress pending -> approved -> solving -> completed.
+    assert final_state.status == "completed", (
+        f"stage={final_state.current_stage} status={final_state.status}")
     assert final_state.decomposition_plan is not None
     assert len(final_state.decomposition_plan.sub_problems) == 2
-    
+    assert final_state.final_solution is not None
+
     # Verify mocks were called
     mock_run_content_analysis.assert_called_once()
     mock_run_ai_decomposition.assert_called_once()
-    assert mock_generate_solution.call_count == 0
-    assert mock_run_gauntlet.call_count == 0
-    mock_request_chat.assert_not_called()
+    assert mock_generate_solution.call_count >= 2
+    # Red/final gauntlets run headless; gold gauntlets via run_gauntlet.
+    assert mock_run_gauntlet.call_count + mock_run_gauntlet_headless.call_count >= 6
 
 @pytest.mark.skip(reason="Lean verification moved to dedicated async hook and is covered separately")
 @patch('workflow_engine._request_openai_compatible_chat')

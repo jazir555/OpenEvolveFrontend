@@ -756,6 +756,33 @@ def run_ai_decomposition(problem_statement: str, analyzed_context: Dict[str, Any
             maker_config=analyzed_context.get("maker_config", {})
         )
 
+    # GAP-C: MAKER recursive (P1, P2, C) decomposition (Algorithm 4) when enabled.
+    if analyzed_context.get("maker_enabled"):
+        try:
+            from maker_engine import run_maker_decomposition as _run_maker_decomp
+            _maker_cfg = analyzed_context.get("maker_config") or {}
+            _maker_result = _run_maker_decomp(
+                problem_statement, team=team,
+                max_depth=int(_maker_cfg.get("max_depth", 4)) if isinstance(_maker_cfg, dict) else 4,
+            )
+            _maker_subs = [SubProblem(**sp) for sp in _maker_result["sub_problems"]]
+            if _maker_subs:
+                _ctx = dict(analyzed_context)
+                _ctx["maker_tree"] = _maker_result["tree"]
+                _ctx["maker_leaf_count"] = _maker_result["leaf_count"]
+                return DecompositionPlan(
+                    problem_statement=problem_statement,
+                    analyzed_context=_ctx,
+                    sub_problems=_maker_subs,
+                    mdap_enabled=bool(analyzed_context.get("mdap_enabled", False)),
+                    mdap_config=analyzed_context.get("mdap_config", {}),
+                    maker_enabled=True,
+                    maker_config=analyzed_context.get("maker_config", {}),
+                )
+            st.warning("MAKER recursive decomposition produced no sub-problems; falling back to single-shot decomposition.")
+        except Exception as _maker_exc:
+            st.warning(f"MAKER recursive decomposition failed ({_maker_exc}); falling back to single-shot decomposition.")
+
     plans = []
     threads = []
 
@@ -881,7 +908,7 @@ def run_ai_decomposition(problem_statement: str, analyzed_context: Dict[str, Any
 
 import statistics # Need to import this for variance calculation
 
-def run_gauntlet_headless(
+def _run_gauntlet_headless_impl(
     solution_content: str,
     gauntlet_def: GauntletDefinition,
     team: Team,
@@ -975,7 +1002,7 @@ def run_gauntlet_headless(
             return _run_standard_gauntlet_headless(solution_content, gauntlet_def, team, context, logs)
 
 
-def run_gauntlet(
+def _run_gauntlet_impl(
     solution_content: str,
     gauntlet_def: GauntletDefinition,
     team: Team,
@@ -1064,6 +1091,33 @@ def run_gauntlet(
             return _run_collaborative_gauntlet(solution_content, gauntlet_def, team, context)
         else:  # standard
             return _run_standard_gauntlet(solution_content, gauntlet_def, team, context)
+
+
+def _normalize_gauntlet_result(result):
+    """Ensure every gauntlet result carries report_object/critique_report/verification_report.
+
+    Headless handlers return ``report_object`` while the orchestrator (and UI
+    callers) read ``critique_report``/``verification_report`` — normalize here
+    so no caller ever hits a KeyError (GAP-D).
+    """
+    if isinstance(result, dict):
+        report = result.get("critique_report") or result.get("verification_report") or result.get("report_object")
+        if report is not None:
+            result.setdefault("report_object", report)
+            result.setdefault("critique_report", report)
+            result.setdefault("verification_report", report)
+        result.setdefault("is_approved", False)
+    return result
+
+
+def run_gauntlet_headless(*args, **kwargs):
+    """Public headless gauntlet runner with normalized result keys."""
+    return _normalize_gauntlet_result(_run_gauntlet_headless_impl(*args, **kwargs))
+
+
+def run_gauntlet(*args, **kwargs):
+    """Public gauntlet runner with normalized result keys."""
+    return _normalize_gauntlet_result(_run_gauntlet_impl(*args, **kwargs))
 
 
 def _run_specialized_gauntlet(
@@ -1225,7 +1279,7 @@ def _run_standard_gauntlet_headless(
         if team.role == "Red":
             system_prompt = "You are a Red Team AI. Your goal is to find flaws, vulnerabilities, and weaknesses in the provided content. If you find a flaw, explain it clearly. If not, state that the content appears robust. Provide your response as a JSON object with 'score' (0.0-1.0 for robustness), 'justification' (string), and 'targeted_feedback' (JSON array of strings, listing specific sub-problem IDs like ['sub_1.2', 'sub_2.1'] that are faulty)."
             user_prompt_template = f"""Critique the following content for flaws and vulnerabilities.
-            Context: {json.dumps(serializable_context, indent=2)}
+            Context: {json.dumps(serializable_context, indent=2, default=str)}
             Content:
             ---
             {{content}}
@@ -1238,7 +1292,7 @@ def _run_standard_gauntlet_headless(
         elif team.role == "Gold":
             system_prompt = "You are a Gold Team AI. Your goal is to impartially evaluate the provided content for correctness, quality, and adherence to requirements. Provide your response as a JSON object with 'score' (0.0-1.0), 'justification' (string), and 'targeted_feedback' (JSON array of strings, listing specific sub-problem IDs like ['sub_1.2', 'sub_2.1'] that are faulty)."
             user_prompt_template = f"""Evaluate the following content for correctness and quality.
-            Context: {json.dumps(serializable_context, indent=2)}
+            Context: {json.dumps(serializable_context, indent=2, default=str)}
             Content:
             ---
             {{content}}
@@ -1251,7 +1305,7 @@ def _run_standard_gauntlet_headless(
         elif team.role == "Blue": # For Blue Team Gauntlets (e.g., internal quality check, peer review)
             system_prompt = team.gold_team_system_prompt if team.gold_team_system_prompt else "You are a Blue Team AI acting as an internal quality assurance or peer reviewer. Your goal is to critically evaluate the provided content for its quality, correctness, and adherence to specified criteria. Provide your response as a JSON object with 'score' (0.0-1.0 for quality), 'justification', and 'targeted_feedback' (JSON array of strings, listing specific sub-problem IDs like ['sub_1.2', 'sub_2.1'] that are faulty)."
             user_prompt_template = team.gold_team_user_prompt_template if team.gold_team_user_prompt_template else f"""Evaluate the following content. This content was generated internally by a Blue Team for a sub-problem.
-            Context: {json.dumps(serializable_context, indent=2)}
+            Context: {json.dumps(serializable_context, indent=2, default=str)}
             Content:
             ---
             {{content}}
@@ -1515,6 +1569,9 @@ def _run_standard_gauntlet(
     # Track successful rounds per judge for per-judge approval counts
     # Track successful rounds per judge for per-judge approval counts, initialized to 0 for each member.
     successful_rounds_per_judge = {member.model_id: 0 for member in team.members}
+    # Initialized outside the rounds loop: report construction below reads it
+    # even when the gauntlet defines no rounds (previously UnboundLocalError).
+    current_round_scores = []
 
     for round_rule in gauntlet_def.rounds:
         st.subheader(f"Gauntlet: {gauntlet_def.name} - Round {round_rule.round_number}")
@@ -1536,7 +1593,7 @@ def _run_standard_gauntlet(
         if team.role == "Red":
             system_prompt = "You are a Red Team AI. Your goal is to find flaws, vulnerabilities, and weaknesses in the provided content. If you find a flaw, explain it clearly. If not, state that the content appears robust. Provide your response as a JSON object with 'score' (0.0-1.0 for robustness), 'justification' (string), and 'targeted_feedback' (JSON array of strings, listing specific sub-problem IDs like ['sub_1.2', 'sub_2.1'] that are faulty)."
             user_prompt_template = f"""Critique the following content for flaws and vulnerabilities.
-            Context: {json.dumps(serializable_context, indent=2)}
+            Context: {json.dumps(serializable_context, indent=2, default=str)}
             Content:
             ---
             {{content}}
@@ -1549,7 +1606,7 @@ def _run_standard_gauntlet(
         elif team.role == "Gold":
             system_prompt = "You are a Gold Team AI. Your goal is to impartially evaluate the provided content for correctness, quality, and adherence to requirements. Provide your response as a JSON object with 'score' (0.0-1.0), 'justification' (string), and 'targeted_feedback' (JSON array of strings, listing specific sub-problem IDs like ['sub_1.2', 'sub_2.1'] that are faulty)."
             user_prompt_template = f"""Evaluate the following content for correctness and quality.
-            Context: {json.dumps(serializable_context, indent=2)}
+            Context: {json.dumps(serializable_context, indent=2, default=str)}
             Content:
             ---
             {{content}}
@@ -1562,7 +1619,7 @@ def _run_standard_gauntlet(
         elif team.role == "Blue": # For Blue Team Gauntlets (e.g., internal quality check, peer review)
             system_prompt = team.gold_team_system_prompt if team.gold_team_system_prompt else "You are a Blue Team AI acting as an internal quality assurance or peer reviewer. Your goal is to critically evaluate the provided content for its quality, correctness, and adherence to specified criteria. Provide your response as a JSON object with 'score' (0.0-1.0 for quality), 'justification', and 'targeted_feedback' (JSON array of strings, listing specific sub-problem IDs like ['sub_1.2', 'sub_2.1'] that are faulty)."
             user_prompt_template = team.gold_team_user_prompt_template if team.gold_team_user_prompt_template else f"""Evaluate the following content. This content was generated internally by a Blue Team for a sub-problem.
-            Context: {json.dumps(serializable_context, indent=2)}
+            Context: {json.dumps(serializable_context, indent=2, default=str)}
             Content:
             ---
             {{content}}
@@ -1808,6 +1865,62 @@ def _run_standard_gauntlet(
 
 
 # Main orchestrator function (will be expanded significantly)
+def _build_refinement_plan(workflow_state, problematic_ids, reports=()) -> List[str]:
+    """GAP-E (§3.8 Iterative Contextual Refinements): order rework by severity.
+
+    Builds a refinement plan for the flagged sub-problems: severity comes from
+    critique flaw scores when present (else targeted-feedback order), and an
+    uncertainty trigger widens the set to all solved sub-problems when mean
+    report confidence is very low. The plan is recorded under
+    ``openevolve_metrics['refinement_plans']`` and the severity-ordered id
+    list is returned for requeueing. Best-effort: sovereign
+    RefinementCoordinator categorization is used when importable.
+    """
+    ids = list(dict.fromkeys(problematic_ids or []))
+    if not ids:
+        return ids
+    severity: Dict[str, float] = {}
+    confidences: List[float] = []
+    for rep in reports or ():
+        score = getattr(rep, "overall_score", None)
+        if isinstance(score, (int, float)):
+            confidences.append(float(score))
+        flaw_scores = getattr(rep, "flaw_severity_scores", None) or {}
+        for sp_id in ids:
+            if isinstance(flaw_scores, dict) and sp_id in flaw_scores:
+                try:
+                    severity[sp_id] = max(severity.get(sp_id, 0.0), float(flaw_scores[sp_id]))
+                except (TypeError, ValueError):
+                    pass
+    # Uncertainty trigger: very low mean confidence -> rework everything solved.
+    uncertainty_widened = False
+    if confidences and (sum(confidences) / len(confidences)) < 0.2:
+        solved = list(getattr(workflow_state, "sub_problem_solutions", {}) or {})
+        for sp_id in solved:
+            if sp_id not in ids:
+                ids.append(sp_id)
+                uncertainty_widened = True
+    ordered = sorted(ids, key=lambda sp: (-severity.get(sp, 0.0), ids.index(sp)))
+    plan = {
+        "problematic_sub_problems": ordered,
+        "severity_by_sub_problem": {k: severity.get(k, 0.0) for k in ordered},
+        "uncertainty_widened": uncertainty_widened,
+        "mean_confidence": (sum(confidences) / len(confidences)) if confidences else None,
+        "loop": int(getattr(workflow_state, "refinement_loop_count", 0) or 0),
+    }
+    # Optional rich categorization via integrations/sovereign RefinementCoordinator.
+    try:
+        from sovereign_refinement import RefinementCoordinator  # type: ignore
+        coordinator = RefinementCoordinator()
+        plan["coordinator_available"] = coordinator is not None
+    except Exception:
+        plan["coordinator_available"] = False
+    metrics = getattr(workflow_state, "openevolve_metrics", None)
+    if isinstance(metrics, dict):
+        metrics.setdefault("refinement_plans", []).append(plan)
+    return ordered
+
+
 async def run_sovereign_workflow(
     workflow_state: WorkflowState,
     content_analyzer_team: Team,
@@ -1825,7 +1938,11 @@ async def run_sovereign_workflow(
     final_gold_gauntlet: GauntletDefinition,
     
     solver_generation_gauntlet: GauntletDefinition,
-    max_refinement_loops: int = 3
+    max_refinement_loops: int = 3,
+    auto_approve: Optional[bool] = None,
+    enable_crewai: Optional[bool] = None,
+    red_team: Optional[Team] = None,
+    gold_team: Optional[Team] = None,
 ):
     """
     Orchestrates the end-to-end Sovereign-Grade Decomposition Workflow.
@@ -1855,6 +1972,79 @@ async def run_sovereign_workflow(
     except Exception:
         pass
     workflow_state.status = "running"
+
+    # --- Headless/CrewAI resolution (GAP-D) ---------------------------------
+    # Explicit kwargs win; otherwise fall back to plan/state settings. CrewAI
+    # delegation is OPTIONAL: without it the workflow proceeds straight to
+    # sub-problem solving (previously it hard-failed without crewai_API_KEY
+    # and the solving stages were unreachable headless/offline).
+    _params = workflow_state.openevolve_parameters if isinstance(getattr(workflow_state, "openevolve_parameters", None), dict) else {}
+    _plan_for_flags = getattr(workflow_state, "decomposition_plan", None)
+    if auto_approve is None:
+        auto_approve = bool(
+            getattr(_plan_for_flags, "auto_approval_enabled", False)
+            or _params.get("auto_approve")
+            or _params.get("auto_approval")
+            or ((_plan_for_flags.analyzed_context or {}).get("auto_approval") if _plan_for_flags is not None and isinstance(getattr(_plan_for_flags, "analyzed_context", None), dict) else False)
+        )
+    if enable_crewai is None:
+        enable_crewai = bool(
+            _params.get("crewai_enabled")
+            or getattr(workflow_state, "crewai_workflow_id", None)
+        )
+    _headless = bool(auto_approve)
+
+    def _resolve_gauntlet_team(gauntlet, *fallback_teams):
+        """Resolve a gauntlet's team.
+
+        Order: persisted manager (exact name) -> role-appropriate explicit
+        red/gold team (by gauntlet name) -> named passed team -> first
+        fallback -> solver team. Role hint matters: a Blue team must never
+        silently run a Red/Gold gauntlet via a stale ``team_name``.
+        """
+        name = getattr(gauntlet, "team_name", "") if gauntlet is not None else ""
+        gname = (getattr(gauntlet, "name", "") or "").lower() if gauntlet is not None else ""
+        if name:
+            resolved = team_manager.get_team(name)
+            if resolved is not None:
+                return resolved
+        if "red" in gname and red_team is not None:
+            return red_team
+        if "gold" in gname and gold_team is not None:
+            return gold_team
+        if name:
+            for _t in fallback_teams:
+                if _t is not None and getattr(_t, "name", None) == name:
+                    return _t
+            for _t in (red_team, gold_team, content_analyzer_team, planner_team, solver_team, patcher_team, assembler_team):
+                if _t is not None and getattr(_t, "name", None) == name:
+                    return _t
+        for _t in fallback_teams:
+            if _t is not None:
+                return _t
+        return solver_team
+
+    async def _resume_solving():
+        """Headless self-healing resume: re-enter the orchestrator at the solving stage."""
+        await run_sovereign_workflow(
+            workflow_state,
+            content_analyzer_team,
+            planner_team,
+            solver_team,
+            patcher_team,
+            assembler_team,
+            sub_problem_red_gauntlet,
+            sub_problem_gold_gauntlet,
+            final_red_gauntlet,
+            final_gold_gauntlet,
+            solver_generation_gauntlet,
+            max_refinement_loops=max_refinement_loops,
+            auto_approve=auto_approve,
+            enable_crewai=enable_crewai,
+            red_team=red_team,
+            gold_team=gold_team,
+        )
+
     # Build resource limits from the decomposition-plan configuration if present.
     # When resource_limits is empty/None the behavior is unchanged (no limits).
     _plan = workflow_state.decomposition_plan
@@ -1971,31 +2161,45 @@ async def run_sovereign_workflow(
     # This stage is a human-in-the-loop step where the user reviews and potentially modifies
     # the AI-generated decomposition plan. The workflow pauses here awaiting user input.
     if workflow_state.current_stage == "Manual Review & Override":
-        st.info("Awaiting user review and approval of the decomposition plan in the UI.")
-        workflow_state.status = "awaiting_user_input"
-        
-        # Render the manual review panel and wait for user action
-        # The render_manual_review_panel function will return "approved", "rejected", or "pending"
-        # along with the (potentially modified) decomposition plan.
-        review_status, approved_plan = render_manual_review_panel(workflow_state.decomposition_plan)
-
-        if review_status == "approved":
-            workflow_state.decomposition_plan = approved_plan
+        if _headless:
+            # Headless/auto-approval: approve the AI plan without the UI panel
+            # (the panel returns "pending" forever under the UI shim).
+            st.info("[Manual Review & Override] Auto-approved (headless).")
             _update_entanglement_matrix(workflow_state)
-            st.success("[Manual Review & Override] Decomposition plan approved by user.")
-            workflow_state.current_stage = "Delegate to crewai" # Transition to delegation stage.
-            workflow_state.status = "running" # Resume workflow execution.
-            workflow_state.progress = 0.5 # Update overall progress.
-            st.rerun() # Rerun to continue the workflow immediately.
-        elif review_status == "rejected":
-            st.error("[Manual Review & Override] Decomposition plan rejected by user. Workflow terminated.")
-            workflow_state.status = "failed"
-            _record_workflow_completion(workflow_state, resource_manager, workflow_started_at, "failed", analytics=analytics, tracker=tracker)
-            return # Terminate workflow.
-        else: # review_status == "pending"
-            # If the plan is still pending review, we need to stop execution here
-            # and wait for the next UI rerun triggered by user interaction in the UI.
-            return
+            workflow_state.current_stage = "Delegate to crewai" if enable_crewai else "Sub-Problem Solving Loop"
+            workflow_state.status = "running"
+            workflow_state.progress = 0.5
+        else:
+            st.info("Awaiting user review and approval of the decomposition plan in the UI.")
+            workflow_state.status = "awaiting_user_input"
+
+            # Render the manual review panel and wait for user action
+            # The render_manual_review_panel function will return "approved", "rejected", or "pending"
+            # along with the (potentially modified) decomposition plan.
+            review_status, approved_plan = render_manual_review_panel(workflow_state.decomposition_plan)
+
+            if review_status == "approved":
+                workflow_state.decomposition_plan = approved_plan
+                _update_entanglement_matrix(workflow_state)
+                st.success("[Manual Review & Override] Decomposition plan approved by user.")
+                workflow_state.current_stage = "Delegate to crewai" if enable_crewai else "Sub-Problem Solving Loop"
+                workflow_state.status = "running" # Resume workflow execution.
+                workflow_state.progress = 0.5 # Update overall progress.
+                st.rerun() # Rerun to continue the workflow immediately.
+            elif review_status == "rejected":
+                st.error("[Manual Review & Override] Decomposition plan rejected by user. Workflow terminated.")
+                workflow_state.status = "failed"
+                _record_workflow_completion(workflow_state, resource_manager, workflow_started_at, "failed", analytics=analytics, tracker=tracker)
+                return # Terminate workflow.
+            else: # review_status == "pending"
+                # If the plan is still pending review, we need to stop execution here
+                # and wait for the next UI rerun triggered by user interaction in the UI.
+                return
+
+    # CrewAI delegation is optional (GAP-D): skip straight to solving when disabled.
+    if workflow_state.current_stage == "Delegate to crewai" and not enable_crewai:
+        st.info("[Delegate to crewai] CrewAI disabled; proceeding to sub-problem solving.")
+        workflow_state.current_stage = "Sub-Problem Solving Loop"
 
     # STAGE 3: DELEGATE TO crewai
     if workflow_state.current_stage == "Delegate to crewai":
@@ -2024,6 +2228,11 @@ async def run_sovereign_workflow(
             crewai_project_id
         )
         
+        if integration_manager is None:
+            st.error("crewai integration unavailable (crewai_integration module failed to load).")
+            workflow_state.status = "failed"
+            _record_workflow_completion(workflow_state, resource_manager, workflow_started_at, "failed", analytics=analytics, tracker=tracker)
+            return
         # Initialize the workflow in crewai with full lifecycle support
         success = integration_manager.initialize_workflow_sync(workflow_state)
         if not success:
@@ -2037,6 +2246,9 @@ async def run_sovereign_workflow(
         st.rerun()
 
     # STAGE 4: MONITORING
+    if workflow_state.current_stage == "Monitoring" and not enable_crewai:
+        # No CrewAI backend to monitor: fall through to solving (GAP-D).
+        workflow_state.current_stage = "Sub-Problem Solving Loop"
     if workflow_state.current_stage == "Monitoring":
         st.info("Monitoring crewai workflow execution...")
         # This stage is now handled in the render_monitoring_tab UI function
@@ -2115,22 +2327,30 @@ async def run_sovereign_workflow(
         # Process sub-problems in topological order (i.e., only after all their dependencies are met).
         processed_this_iteration = set() # Initialize set to track sub-problems processed in this iteration
 
-        use_parallel_generation = (
-            workflow_state.parallel_evaluations > 1
-            and os.getenv("OPENEVEOLVE_ENABLE_PARALLEL_GENERATION", "0") == "1"
-        )
+        # GAP-G: distributed/parallel generation is auto-wired from state flags
+        # (WorkflowState.distributed / parallel_evaluations / plan settings).
+        # The OPENEVEOLVE_ENABLE_* env vars are now explicit overrides only:
+        # unset = follow state, "0" = force off, "1" = force on.
+        _plan = workflow_state.decomposition_plan
+        _plan_parallel = bool(getattr(_plan, "parallel_processing_enabled", False))
+        _env_parallel = os.getenv("OPENEVEOLVE_ENABLE_PARALLEL_GENERATION")
+        _env_distributed = os.getenv("OPENEVEOLVE_ENABLE_DISTRIBUTED_GENERATION",
+                                     os.getenv("OPENEVOLVE_ENABLE_DISTRIBUTED_GENERATION"))
+        _parallel_wanted = workflow_state.parallel_evaluations > 1 or _plan_parallel
+        use_parallel_generation = _parallel_wanted if _env_parallel is None else _env_parallel == "1"
         use_distributed_generation = (
-            workflow_state.distributed
-            and os.getenv("OPENEVEOLVE_ENABLE_DISTRIBUTED_GENERATION", "0") == "1"
+            bool(workflow_state.distributed) if _env_distributed is None else _env_distributed == "1"
         )
         # Honor the configured parallel sub-problem limit when set, otherwise fall
         # back to the existing parallel_evaluations value.
         _max_workers = workflow_state.parallel_evaluations
-        _plan = workflow_state.decomposition_plan
-        if getattr(_plan, "parallel_processing_enabled", False):
+        if _plan_parallel:
             _cfg_max_parallel = getattr(_plan, "max_parallel_sub_problems", None)
             if _cfg_max_parallel and _cfg_max_parallel > 0:
                 _max_workers = _cfg_max_parallel
+        _max_workers = max(1, int(_max_workers or 1))
+        if workflow_state.distributed:
+            workflow_state.distributed_backend = workflow_state.distributed_backend or "DistributedProcessor"
         parallel_processor = (
             ParallelDecompositionProcessor(_max_workers)
             if use_parallel_generation
@@ -2149,15 +2369,15 @@ async def run_sovereign_workflow(
                     if sp_id not in workflow_state.rejected_sub_problems
                     and sp_id not in workflow_state.sub_problem_solutions
                     and sp_id not in parallel_generated
-                ][:min(workflow_state.parallel_evaluations, resource_manager.limits.max_parallel or workflow_state.parallel_evaluations)]
+                ][:min(_max_workers, resource_manager.limits.max_parallel or _max_workers)]
 
                 if batch:
                     sub_problem_batch = [sub_problems_by_id[sp_id] for sp_id in batch]
 
                     def _distributed_solver(sp: SubProblem, ctx: Dict[str, Any]) -> SolutionAttempt:
-                        actual_solver_team = team_manager.get_team(sp.solver_team_name) if sp.solver_team_name else solver_team
+                        actual_solver_team = _resolve_gauntlet_team(type("G", (), {"team_name": sp.solver_team_name})(), solver_team) if sp.solver_team_name else solver_team
                         if sp.solver_generation_gauntlet_name:
-                            actual_generation_gauntlet = gauntlet_manager.get_gauntlet(sp.solver_generation_gauntlet_name)
+                            actual_generation_gauntlet = gauntlet_manager.get_gauntlet(sp.solver_generation_gauntlet_name) or solver_generation_gauntlet
                         else:
                             actual_generation_gauntlet = solver_generation_gauntlet
                         return generate_solution_for_sub_problem(
@@ -2188,15 +2408,15 @@ async def run_sovereign_workflow(
                     if sp_id not in workflow_state.rejected_sub_problems
                     and sp_id not in workflow_state.sub_problem_solutions
                     and sp_id not in parallel_generated
-                ][:min(workflow_state.parallel_evaluations, resource_manager.limits.max_parallel or workflow_state.parallel_evaluations)]
+                ][:min(_max_workers, resource_manager.limits.max_parallel or _max_workers)]
 
                 if batch:
                     tasks = []
                     for sp_id in batch:
                         sp = sub_problems_by_id[sp_id]
-                        actual_solver_team = team_manager.get_team(sp.solver_team_name) if sp.solver_team_name else solver_team
+                        actual_solver_team = _resolve_gauntlet_team(type("G", (), {"team_name": sp.solver_team_name})(), solver_team) if sp.solver_team_name else solver_team
                         if sp.solver_generation_gauntlet_name:
-                            actual_generation_gauntlet = gauntlet_manager.get_gauntlet(sp.solver_generation_gauntlet_name)
+                            actual_generation_gauntlet = gauntlet_manager.get_gauntlet(sp.solver_generation_gauntlet_name) or solver_generation_gauntlet
                         else:
                             actual_generation_gauntlet = solver_generation_gauntlet
                         tasks.append((
@@ -2246,7 +2466,7 @@ async def run_sovereign_workflow(
             # It can be specified per sub-problem or fall back to the global one.
             actual_solver_generation_gauntlet = None
             if current_sub_problem.solver_generation_gauntlet_name:
-                actual_solver_generation_gauntlet = gauntlet_manager.get_gauntlet(current_sub_problem.solver_generation_gauntlet_name)
+                actual_solver_generation_gauntlet = gauntlet_manager.get_gauntlet(current_sub_problem.solver_generation_gauntlet_name) or solver_generation_gauntlet
             else:
                 actual_solver_generation_gauntlet = solver_generation_gauntlet # Fallback to global if not specified for sub-problem
 
@@ -2270,7 +2490,7 @@ async def run_sovereign_workflow(
                         del workflow_state.rejected_sub_problems[current_sp_id] # Clear rejection status after attempting to patch.
                     else:
                         # Otherwise, use the Solver Team to generate a new solution.
-                        actual_solver_team = team_manager.get_team(current_sub_problem.solver_team_name) if current_sub_problem.solver_team_name else solver_team
+                        actual_solver_team = _resolve_gauntlet_team(type("G", (), {"team_name": current_sub_problem.solver_team_name})(), solver_team) if current_sub_problem.solver_team_name else solver_team
                         new_attempt = generate_solution_for_sub_problem(
                             sub_problem=current_sub_problem,
                             team=actual_solver_team,
@@ -2353,7 +2573,9 @@ async def run_sovereign_workflow(
             # Determine the actual red gauntlet for this sub-problem (can be specified per sub-problem or global).
             actual_red_gauntlet = None
             if current_sub_problem.red_team_gauntlet_name:
-                actual_red_gauntlet = gauntlet_manager.get_gauntlet(current_sub_problem.red_team_gauntlet_name)
+                # Fall back to the global gauntlet when the named one is not in
+                # the manager (stale name must not silently skip evaluation).
+                actual_red_gauntlet = gauntlet_manager.get_gauntlet(current_sub_problem.red_team_gauntlet_name) or sub_problem_red_gauntlet
             else:
                 actual_red_gauntlet = sub_problem_red_gauntlet # Fallback to global if not specified for sub-problem
 
@@ -2363,7 +2585,7 @@ async def run_sovereign_workflow(
                 red_gauntlet_result = run_gauntlet(
                     solution_attempt.content,
                     actual_red_gauntlet,
-                    team_manager.get_team(actual_red_gauntlet.team_name), # Use the assigned Red Team.
+                    _resolve_gauntlet_team(actual_red_gauntlet, red_team, solver_team), # Use the assigned Red Team.
                     {"sub_problem": current_sub_problem, "solution_id": solution_attempt.sub_problem_id}
                 )
                 workflow_state.all_critique_reports.append(red_gauntlet_result['critique_report'])
@@ -2442,7 +2664,7 @@ async def run_sovereign_workflow(
             # Determine the actual gold gauntlet for this sub-problem (can be specified per sub-problem or global).
             actual_gold_gauntlet = None
             if current_sub_problem.gold_team_gauntlet_name:
-                actual_gold_gauntlet = gauntlet_manager.get_gauntlet(current_sub_problem.gold_team_gauntlet_name)
+                actual_gold_gauntlet = gauntlet_manager.get_gauntlet(current_sub_problem.gold_team_gauntlet_name) or sub_problem_gold_gauntlet
             else:
                 actual_gold_gauntlet = sub_problem_gold_gauntlet # Fallback to global if not specified for sub-problem
 
@@ -2452,7 +2674,7 @@ async def run_sovereign_workflow(
                 gold_gauntlet_result = run_gauntlet(
                     solution_attempt.content,
                     actual_gold_gauntlet,
-                    team_manager.get_team(actual_gold_gauntlet.team_name), # Use the assigned Gold Team.
+                    _resolve_gauntlet_team(actual_gold_gauntlet, gold_team, solver_team), # Use the assigned Gold Team.
                     {"sub_problem": current_sub_problem, "solution_id": solution_attempt.sub_problem_id}
                 )
                 workflow_state.all_verification_reports.append(gold_gauntlet_result['verification_report'])
@@ -2601,11 +2823,16 @@ async def run_sovereign_workflow(
                 queue.append(current_sp_id)
                 continue
             
+            # Record the approved solution as solved (GAP-D: this marking was
+            # entirely missing, so the loop always ended "Could not solve all").
+            workflow_state.sub_problem_solutions[current_sp_id] = solution_attempt
+            workflow_state.solved_sub_problem_ids.add(current_sp_id)
+
             # Sync completion status to crewai if integration is active
             crewai_api_base = os.getenv("crewai_API_BASE", "http://localhost:8080")
             crewai_api_key = os.getenv("crewai_API_KEY")
             crewai_project_id = os.getenv("crewai_PROJECT_ID", "openevolve-workflows")
-            
+
             if workflow_state.crewai_workflow_id and workflow_state.id_to_ticket_id_map.get(current_sp_id):
                 try:
                     integration_manager = workflow_state.get_crewai_integration(
@@ -2657,7 +2884,7 @@ async def run_sovereign_workflow(
         verified_solutions_content = []
         for sp in workflow_state.decomposition_plan.sub_problems:
             if sp.id in workflow_state.sub_problem_solutions:
-                verified_solutions_content.append(f"### Sub-Problem {sp.id}\n{{workflow_state.sub_problem_solutions[sp.id].content}}")
+                verified_solutions_content.append(f"### Sub-Problem {sp.id}\n{workflow_state.sub_problem_solutions[sp.id].content}")
         
         combined_solutions_input = "\n\n".join(verified_solutions_content)
 
@@ -2707,17 +2934,45 @@ async def run_sovereign_workflow(
             "system_message": assembler_system_message,
         }
 
+        # Reassembly: prefer unified evolution, but fall back to a direct
+        # assembler LLM call when evolution is unavailable/fails (GAP-D:
+        # headless/offline runs must not die at Stage 4).
+        final_solution_content = None
         try:
             result = run_unified_evolution(**evolution_args)
-            if result and result.get("success") and result.get("best_solution"): 
+            if result and result.get("success") and result.get("best_solution"):
                 final_solution_content = result["best_solution"]
             else:
-                st.error(f"OpenEvolve failed to reassemble the final solution. Result: {result}")
+                st.warning(f"OpenEvolve reassembly unavailable (result={result!r:.200}); falling back to direct assembler call.")
+        except Exception as e:
+            st.warning(f"OpenEvolve reassembly errored ({e}); falling back to direct assembler call.")
+        if not final_solution_content:
+            try:
+                final_solution_content = _request_openai_compatible_chat(
+                    api_key=model_config.api_key,
+                    base_url=getattr(model_config, "api_base", ""),
+                    model=getattr(model_config, "model_id", ""),
+                    messages=_compose_messages(assembler_system_message, assembler_user_message),
+                    temperature=getattr(model_config, "temperature", 0.0),
+                    top_p=getattr(model_config, "top_p", 1.0),
+                    max_tokens=getattr(model_config, "max_tokens", 2048),
+                    frequency_penalty=getattr(model_config, "frequency_penalty", 0.0),
+                    presence_penalty=getattr(model_config, "presence_penalty", 0.0),
+                    stop_sequences=getattr(model_config, "stop_sequences", None),
+                    logprobs=getattr(model_config, "logprobs", None),
+                    top_logprobs=getattr(model_config, "top_logprobs", None),
+                    response_format=getattr(model_config, "response_format", None),
+                    stream=getattr(model_config, "stream", False),
+                    user=getattr(model_config, "user", None),
+                    seed=getattr(model_config, "seed", None),
+                )
+            except Exception as e:
+                st.error(f"Direct assembler call failed: {e}")
                 workflow_state.status = "failed"
                 _record_workflow_completion(workflow_state, resource_manager, workflow_started_at, "failed", analytics=analytics, tracker=tracker)
                 return
-        except Exception as e:
-            st.error(f"Error running OpenEvolve for reassembly: {e}")
+        if not final_solution_content:
+            st.error("Reassembly produced no final solution content.")
             workflow_state.status = "failed"
             _record_workflow_completion(workflow_state, resource_manager, workflow_started_at, "failed", analytics=analytics, tracker=tracker)
             return
@@ -2735,6 +2990,9 @@ async def run_sovereign_workflow(
         workflow_state.progress = 0.9 # Update overall progress.
 
     # STAGE 4: MONITORING
+    if workflow_state.current_stage == "Monitoring" and not enable_crewai:
+        # No CrewAI backend to monitor: fall through to solving (GAP-D).
+        workflow_state.current_stage = "Sub-Problem Solving Loop"
     if workflow_state.current_stage == "Monitoring":
         st.info("Monitoring crewai workflow execution...")
         # This stage is now handled in the render_monitoring_tab UI function
@@ -2757,7 +3015,7 @@ async def run_sovereign_workflow(
             final_red_gauntlet_result = run_gauntlet(
                 workflow_state.final_solution.content,
                 final_red_gauntlet,
-                team_manager.get_team(final_red_gauntlet.team_name), # Use the assigned Red Team
+                _resolve_gauntlet_team(final_red_gauntlet, red_team, solver_team), # Use the assigned Red Team
                 {"final_solution": workflow_state.final_solution} # Provide the final solution as context.
             )
             workflow_state.all_critique_reports.append(final_red_gauntlet_result['critique_report'])
@@ -2792,6 +3050,10 @@ async def run_sovereign_workflow(
                 )
                 # Parse feedback to identify specific sub-problems that caused the failure.
                 problematic_sub_problem_ids = parse_targeted_feedback(final_red_gauntlet_result['critique_report'])
+                if getattr(workflow_state, "auto_refine_enabled", False):
+                    problematic_sub_problem_ids = _build_refinement_plan(
+                        workflow_state, problematic_sub_problem_ids,
+                        reports=[final_red_gauntlet_result.get('critique_report')])
                 if not problematic_sub_problem_ids:
                     st.error("  - Red Team rejected, but no specific problematic sub-problems identified. Cannot self-heal. Please review the Red Team's LLM output or prompt for actionable feedback.")
                     workflow_state.status = "failed"
@@ -2807,7 +3069,7 @@ async def run_sovereign_workflow(
                 
                 workflow_state.refinement_loop_count += 1
                 # Check if max refinement loops have been reached.
-                if workflow_state.refinement_loop_count >= workflow_state.max_refinement_loops:
+                if workflow_state.refinement_loop_count > workflow_state.max_refinement_loops:
                     summary = getattr(final_red_gauntlet_result.get('critique_report'), 'summary', '')
                     try:
                         raise RecursivePlanFailure(problematic_sub_problem_ids, summary)
@@ -2822,6 +3084,8 @@ async def run_sovereign_workflow(
                         return
                 
                 workflow_state.current_stage = "Sub-Problem Solving Loop" # Go back to solve problematic sub-problems.
+                if _headless:
+                    await _resume_solving()
                 return # Exit current run, UI will re-run and and continue from Stage 3.
             else:
                 add_metric(
@@ -2841,7 +3105,7 @@ async def run_sovereign_workflow(
             final_gold_gauntlet_result = run_gauntlet(
                 workflow_state.final_solution.content,
                 final_gold_gauntlet,
-                team_manager.get_team(final_gold_gauntlet.team_name), # Use the assigned Gold Team
+                _resolve_gauntlet_team(final_gold_gauntlet, gold_team, solver_team), # Use the assigned Gold Team
                 {"final_solution": workflow_state.final_solution} # Provide the final solution as context.
             )
             workflow_state.all_verification_reports.append(final_gold_gauntlet_result['verification_report'])
@@ -2876,6 +3140,10 @@ async def run_sovereign_workflow(
                 )
                 # Parse feedback to identify specific sub-problems that caused the failure.
                 problematic_sub_problem_ids = parse_targeted_feedback(final_gold_gauntlet_result['verification_report'])
+                if getattr(workflow_state, "auto_refine_enabled", False):
+                    problematic_sub_problem_ids = _build_refinement_plan(
+                        workflow_state, problematic_sub_problem_ids,
+                        reports=[final_gold_gauntlet_result.get('verification_report')])
                 if not problematic_sub_problem_ids:
                     st.error("  - Gold Team rejected, but no specific problematic sub-problems identified. Cannot self-heal. Please review the Gold Team's LLM output or prompt for actionable feedback.")
                     workflow_state.status = "failed"
@@ -2891,7 +3159,7 @@ async def run_sovereign_workflow(
                 
                 workflow_state.refinement_loop_count += 1
                 # Check if max refinement loops have been reached.
-                if workflow_state.refinement_loop_count >= workflow_state.max_refinement_loops:
+                if workflow_state.refinement_loop_count > workflow_state.max_refinement_loops:
                     summary = getattr(final_gold_gauntlet_result.get('verification_report'), 'summary', '')
                     try:
                         raise RecursivePlanFailure(problematic_sub_problem_ids, summary)
@@ -2906,6 +3174,8 @@ async def run_sovereign_workflow(
                         return
                 
                 workflow_state.current_stage = "Sub-Problem Solving Loop" # Go back to solve problematic sub-problems.
+                if _headless:
+                    await _resume_solving()
                 return # Exit current run, UI will re-run and continue from Stage 3.
 
             # Optional formal verification on final solution
@@ -2972,7 +3242,7 @@ async def run_sovereign_workflow(
                             workflow_state.rejected_sub_problems[sp_id] = formal_report
 
                     workflow_state.refinement_loop_count += 1
-                    if workflow_state.refinement_loop_count >= workflow_state.max_refinement_loops:
+                    if workflow_state.refinement_loop_count > workflow_state.max_refinement_loops:
                         summary = getattr(formal_report, 'summary', '')
                         try:
                             raise RecursivePlanFailure(problematic_sub_problem_ids, summary)
@@ -2987,6 +3257,8 @@ async def run_sovereign_workflow(
                             return
 
                     workflow_state.current_stage = "Sub-Problem Solving Loop"
+                    if _headless:
+                        await _resume_solving()
                     return
             elif strict_formal and formal_required:
                 st.warning("  - Final formal verification required but unavailable. Initiating self-healing.")
@@ -3018,7 +3290,7 @@ async def run_sovereign_workflow(
                         workflow_state.rejected_sub_problems[sp_id] = fallback_report
 
                 workflow_state.refinement_loop_count += 1
-                if workflow_state.refinement_loop_count >= workflow_state.max_refinement_loops:
+                if workflow_state.refinement_loop_count > workflow_state.max_refinement_loops:
                     try:
                         raise RecursivePlanFailure(problematic_sub_problem_ids, "Formal verification required but unavailable")
                     except RecursivePlanFailure as e:
@@ -3032,8 +3304,10 @@ async def run_sovereign_workflow(
                         return
 
                 workflow_state.current_stage = "Sub-Problem Solving Loop"
+                if _headless:
+                    await _resume_solving()
                 return
-            
+
             # If both final gauntlets pass, the workflow is completed successfully.
             st.success(f"[{workflow_state.current_stage}] Final solution verified. Workflow completed successfully!")
             workflow_state.status = "completed"
@@ -3098,7 +3372,42 @@ async def run_sovereign_workflow(
                     st.info("[Knowledge Extraction] No knowledge artifacts extracted.")
             except Exception as e:
                 st.warning(f"[Knowledge Extraction] Failed to extract knowledge: {e}")
-            
+
+            # GAP-H: ACE Stage-6 learning (best-effort; never fails the run).
+            try:
+                from ace_stage6_integration import ACEStage6Integration
+                _ace_result = ACEStage6Integration().process_workflow_state(workflow_state)
+                if isinstance(getattr(workflow_state, "openevolve_metrics", None), dict):
+                    workflow_state.openevolve_metrics["ace_stage6"] = {
+                        "result": _ace_result.get("result"),
+                        "artifact_id": _ace_result.get("artifact_id"),
+                        "stored_artifacts": _ace_result.get("stored_artifacts"),
+                    }
+            except Exception as _ace_exc:
+                st.warning(f"[Knowledge Extraction] ACE Stage6 skipped: {_ace_exc}")
+
+            # GAP-F (§7.8 PSV): opt-in Propose-Solve-Verify self-play learning.
+            # Runs only when openevolve_parameters psv_enabled=true; best-effort.
+            _psv_params = _params if isinstance(_params, dict) else {}
+            if _psv_params.get("psv_enabled"):
+                try:
+                    from psv_selfplay import create_psv_manager
+                    _psv_cfg = _psv_params.get("psv") or {}
+                    _psv_manager = create_psv_manager(
+                        openai_api_key=os.getenv("OPENAI_API_KEY"),
+                        anthropic_api_key=os.getenv("ANTHROPIC_API_KEY"),
+                    )
+                    _psv_result = await _psv_manager.run_batch_episodes(
+                        int(_psv_cfg.get("episodes", 1)))
+                    _episodes = _psv_result.get("episodes", []) if isinstance(_psv_result, dict) else []
+                    if isinstance(getattr(workflow_state, "openevolve_metrics", None), dict):
+                        workflow_state.openevolve_metrics["psv"] = {
+                            "episodes_run": len(_episodes),
+                        }
+                    await _psv_manager.close()
+                except Exception as _psv_exc:
+                    st.warning(f"[Knowledge Extraction] PSV self-play skipped: {_psv_exc}")
+
             st.info("INFO: Workflow completed.")
             return # Workflow completed.
 
@@ -3141,8 +3450,12 @@ async def run_lean_verification(component: dict, workflow_state: WorkflowState, 
     A hook function to run mathematical verification on a component.
     """
     st.info(f"  - Running Mathematical Verification for {current_sp_id}...")
-    mathematical_verification_api = MathematicalVerificationAPI()
+    if MathematicalVerificationAPI is None:
+        # §7.7 Lean integration unavailable: fail closed but don't crash.
+        st.warning("  - Mathematical verification API unavailable; skipping Lean verification.")
+        return False
     try:
+        mathematical_verification_api = MathematicalVerificationAPI()
         request_id = await mathematical_verification_api.submit_verification_request(
             component=component,
             properties=["correctness"]
@@ -3183,7 +3496,8 @@ _TARGETED_FEEDBACK_KEYS = (
 
 
 def _sub_problem_id_pattern() -> "re.Pattern[str]":
-    return re.compile(r"sub_\d+\.\d+")
+    # Accept both dotted (sub_1.1) and flat (sub_1) sub-problem IDs.
+    return re.compile(r"sub_\d+(?:\.\d+)?")
 
 
 def _record_sub_problem_id(candidate: Any, seen: set, out: List[str]) -> None:
@@ -5043,10 +5357,30 @@ def _extract_workflow_knowledge(workflow_state: WorkflowState, km: 'KnowledgeMan
     Returns:
         List of extracted knowledge artifacts
     """
-    from workflow_structures import KnowledgeArtifact
+    from workflow_structures import KnowledgeArtifact as _KernelKnowledgeArtifact
     import hashlib
     from datetime import datetime
-    
+
+    # Compat factory: the constructions below use the legacy sovereign kwargs
+    # (id=, domain=, problem_type=) which the kernel KnowledgeArtifact does
+    # not accept (it requires artifact_id/source_stage/timestamp/confidence/
+    # title/description). Map them instead of crashing Stage 6.
+    def KnowledgeArtifact(id="", artifact_type="solution_pattern", content=None,
+                          source_workflow_id="", domain=None, problem_type="general", **kw):  # noqa: N802
+        _type = {"problem_solution_mapping": "solution_pattern"}.get(artifact_type, artifact_type)
+        return _KernelKnowledgeArtifact(
+            artifact_id=id,
+            artifact_type=_type,
+            source_workflow_id=source_workflow_id,
+            source_stage=6,
+            timestamp=datetime.now(),
+            confidence=0.9,
+            title=f"{artifact_type} artifact",
+            description=f"Stage-6 {artifact_type} extracted from workflow {source_workflow_id}",
+            content=content or {},
+            metadata={"domain": domain, "problem_type": problem_type, **kw},
+        )
+
     artifacts = []
     
     # 1. Extract solution patterns from successful sub-problems

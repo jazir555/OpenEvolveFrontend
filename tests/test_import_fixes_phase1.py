@@ -9,7 +9,7 @@ import importlib
 from typing import List, Tuple
 
 
-def test_import(module_name: str, item_name: str = None) -> Tuple[bool, str]:
+def _check_import(module_name: str, item_name: str = None) -> Tuple[bool, str]:
     """
     Test importing a module or specific item from a module.
     
@@ -84,7 +84,7 @@ def main():
     errors = []
     
     for module_name, item_name in fixes:
-        success, message = test_import(module_name, item_name)
+        success, message = _check_import(module_name, item_name)
         
         if item_name:
             display_name = f"{module_name}.{item_name}"

@@ -672,3 +672,194 @@ def run_generic_maker(
         "scaling_laws": scaling_laws,
     }
 
+
+# ============================================================================
+# GAP-C: MAKER recursive decomposition (paper Algorithm 4: (P1, P2, C) -> recurse)
+#
+# Each step proposes two sub-problems plus composition instructions C, or
+# declares the problem atomic. Recursion stops at atomic leaves or max_depth.
+# Leaves flatten (DFS order) into dependency-ordered sub-problems: every leaf
+# of the P2 subtree depends on every leaf of the P1 subtree (sequential
+# composition), while leaves inside one subtree stay parallel.
+# ============================================================================
+
+MakerProposer = Callable[[str, int], Dict[str, Any]]
+
+
+@dataclass
+class MakerDecompositionNode:
+    problem: str
+    depth: int = 0
+    is_atomic: bool = True
+    p1: Optional["MakerDecompositionNode"] = None
+    p2: Optional["MakerDecompositionNode"] = None
+    composition: str = ""
+    complexity: float = 0.0
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "problem": self.problem, "depth": self.depth, "is_atomic": self.is_atomic,
+            "composition": self.composition, "complexity": self.complexity,
+            "p1": self.p1.to_dict() if self.p1 else None,
+            "p2": self.p2.to_dict() if self.p2 else None,
+        }
+
+    def leaves(self) -> List["MakerDecompositionNode"]:
+        if self.is_atomic or self.p1 is None:
+            return [self]
+        out: List[MakerDecompositionNode] = []
+        if self.p1:
+            out.extend(self.p1.leaves())
+        if self.p2:
+            out.extend(self.p2.leaves())
+        return out
+
+    def count_nodes(self) -> int:
+        n = 1
+        if self.p1:
+            n += self.p1.count_nodes()
+        if self.p2:
+            n += self.p2.count_nodes()
+        return n
+
+
+def _deterministic_splitter(problem: str, depth: int) -> Dict[str, Any]:
+    """Offline fallback proposer: split once on an explicit conjunction."""
+    for sep in (" and then ", "; then ", " and "):
+        if sep in problem:
+            left, right = problem.split(sep, 1)
+            left, right = left.strip(), right.strip()
+            if left and right:
+                return {"atomic": False, "p1": left, "p2": right,
+                        "composition": f"Apply '{right}' to the result of '{left}'.",
+                        "complexity": 5.0}
+    return {"atomic": True, "complexity": 1.0}
+
+
+class MakerDecomposer:
+    """Recursive (P1, P2, C) decomposer (Algorithm 4). Backend-agnostic:
+
+    inject ``proposer`` for offline runs; otherwise an LLM proposer is built
+    from the first member of ``team``.
+    """
+
+    def __init__(self, team: Optional[Team] = None, proposer: Optional[MakerProposer] = None,
+                 max_depth: int = 4, max_leaves: int = 64):
+        self.team = team
+        self.max_depth = max_depth
+        self.max_leaves = max_leaves
+        if proposer is not None:
+            self._proposer = proposer
+        elif team is not None:
+            self._proposer = self._llm_proposer
+        else:
+            self._proposer = _deterministic_splitter
+
+    # -- default LLM proposer -------------------------------------------------
+    def _llm_proposer(self, problem: str, depth: int) -> Dict[str, Any]:
+        members = getattr(self.team, "members", None) or []
+        if not members:
+            return _deterministic_splitter(problem, depth)
+        cfg = members[0]
+        system = ("You decompose problems recursively (MAKER Algorithm 4). "
+                  "Reply with ONLY a JSON object: {\"atomic\": bool, \"p1\": str|null, "
+                  "\"p2\": str|null, \"composition\": str, \"complexity\": number 1-10}. "
+                  "Set atomic=true only if the problem is a single indivisible step.")
+        user = f"Problem (depth {depth}):\n{problem}"
+        try:
+            raw = _request_openai_compatible_chat(
+                api_key=getattr(cfg, "api_key", ""),
+                base_url=getattr(cfg, "api_base", ""),
+                model=getattr(cfg, "model_id", ""),
+                messages=_compose_messages(system, user),
+                temperature=getattr(cfg, "temperature", 0.0),
+                top_p=getattr(cfg, "top_p", 1.0),
+                max_tokens=getattr(cfg, "max_tokens", 1024),
+            ) or ""
+        except Exception:
+            return _deterministic_splitter(problem, depth)
+        start, end = raw.find("{"), raw.rfind("}")
+        if start >= 0 and end > start:
+            try:
+                data = json.loads(raw[start:end + 1])
+                if isinstance(data, dict):
+                    return data
+            except (json.JSONDecodeError, ValueError):
+                pass
+        return _deterministic_splitter(problem, depth)
+
+    # -- recursion -------------------------------------------------------------
+    def decompose(self, problem_statement: str) -> MakerDecompositionNode:
+        return self._decompose(problem_statement, depth=0)
+
+    def _decompose(self, problem: str, depth: int) -> MakerDecompositionNode:
+        proposal = self._proposer(problem, depth) or {}
+        p1_text = (proposal.get("p1") or "").strip() if isinstance(proposal.get("p1"), str) else None
+        p2_text = (proposal.get("p2") or "").strip() if isinstance(proposal.get("p2"), str) else None
+        atomic = bool(proposal.get("atomic", True)) or depth >= self.max_depth or not p1_text
+        complexity = float(proposal.get("complexity", 0.0) or 0.0)
+        if atomic:
+            return MakerDecompositionNode(problem=problem, depth=depth, is_atomic=True, complexity=complexity)
+        node = MakerDecompositionNode(
+            problem=problem, depth=depth, is_atomic=False,
+            composition=str(proposal.get("composition", "")), complexity=complexity,
+        )
+        node.p1 = self._decompose(p1_text, depth + 1)
+        node.p2 = self._decompose(p2_text, depth + 1) if p2_text else None
+        if node.p2 is None:
+            node.is_atomic = True
+            node.p1 = None
+        return node
+
+    # -- flatten to SubProblem-shaped dicts ------------------------------------
+    def to_sub_problem_dicts(self, root: MakerDecompositionNode) -> List[Dict[str, Any]]:
+        leaves: List[MakerDecompositionNode] = []
+        deps: Dict[int, set] = {}
+
+        def walk(node: MakerDecompositionNode) -> List[int]:
+            if node.is_atomic or node.p1 is None:
+                idx = len(leaves)
+                leaves.append(node)
+                deps[idx] = set()
+                return [idx]
+            left = walk(node.p1)
+            right = walk(node.p2) if node.p2 else []
+            for r in right:
+                deps[r] |= set(left)  # sequential composition: P2 subtree after P1 subtree
+            return left + right
+
+        walk(root)
+        if len(leaves) > self.max_leaves:
+            leaves = leaves[:self.max_leaves]
+        out: List[Dict[str, Any]] = []
+        for i, leaf in enumerate(leaves):
+            sub_id = f"sub_1.{i + 1}"
+            dep_ids = [f"sub_1.{d + 1}" for d in sorted(deps.get(i, set())) if d < len(leaves)]
+            out.append({
+                "id": sub_id,
+                "description": leaf.problem,
+                "dependencies": dep_ids,
+                "ai_suggested_evolution_mode": "standard",
+                "ai_suggested_complexity_score": int(leaf.complexity or 5),
+                "ai_suggested_evaluation_prompt": "Verify this atomic step is correct and complete.",
+                "metadata": {
+                    "maker_recursive": True, "maker_depth": leaf.depth,
+                    "maker_parent_problem": root.problem,
+                },
+            })
+        return out
+
+
+def run_maker_decomposition(problem_statement: str, team: Optional[Team] = None,
+                            proposer: Optional[MakerProposer] = None,
+                            max_depth: int = 4) -> Dict[str, Any]:
+    """Convenience: decompose and flatten in one call."""
+    decomposer = MakerDecomposer(team=team, proposer=proposer, max_depth=max_depth)
+    root = decomposer.decompose(problem_statement)
+    return {
+        "tree": root.to_dict(),
+        "sub_problems": decomposer.to_sub_problem_dicts(root),
+        "leaf_count": len(root.leaves()),
+        "node_count": root.count_nodes(),
+    }
+

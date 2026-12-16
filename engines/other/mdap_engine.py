@@ -286,6 +286,8 @@ class MDAPConfig:
     cache_ttl_seconds: Optional[int] = None
     cache_max_size: int = 5000
     use_enhanced_redflag: bool = False
+    # GAP-B: adapt k from observed success/complexity (AdaptiveThresholdManager).
+    adaptive_k: bool = False
 
 
 @dataclass
@@ -321,18 +323,33 @@ class MDAPCache:
         self.ttl_seconds = ttl_seconds
         self._cache: Dict[str, Dict[str, Any]] = {}
         self._access: Dict[str, float] = {}
+        self._hits = 0
+        self._misses = 0
 
     def get(self, key: str) -> Optional[Any]:
         now = time.time()
         entry = self._cache.get(key)
         if not entry:
+            self._misses += 1
             return None
         if now - entry["timestamp"] > self.ttl_seconds:
             self._cache.pop(key, None)
             self._access.pop(key, None)
+            self._misses += 1
             return None
         self._access[key] = now
+        self._hits += 1
         return entry["value"]
+
+    def get_stats(self) -> Dict[str, Any]:
+        total = self._hits + self._misses
+        return {
+            "hit_rate": (self._hits / total) if total > 0 else 0.0,
+            "hit_count": self._hits,
+            "miss_count": self._misses,
+            "cache_size": len(self._cache),
+            "max_size": self.max_size,
+        }
 
     def set(self, key: str, value: Any):
         if len(self._cache) >= self.max_size:
@@ -393,6 +410,10 @@ class MDAPOrchestrator:
         self.team = team
         self.config = config
         self.selector = AgentSelector(team)
+        self._adaptive = (
+            AdaptiveThresholdManager(initial_k=config.k_min, min_k=config.k_min, max_k=config.k_max)
+            if getattr(config, "adaptive_k", False) else None
+        )
         self.red_flagger = RedFlagger(config.red_flag_rules)
         self.cache = None
         if config.cache_ttl_seconds:
@@ -437,6 +458,13 @@ class MDAPOrchestrator:
             vote_result = self._execute_step(step, task)
 
         status = "success" if vote_result.winner is not None else "failure"
+        _adaptive = getattr(self, "_adaptive", None)
+        if _adaptive is not None:
+            _adaptive.update_threshold({
+                "success": status == "success",
+                "confidence": vote_result.confidence,
+                "complexity": 5.0 + float(step.priority),
+            })
         return MDAPStepResult(step_id=step.step_id, vote_result=vote_result, status=status, retries=retries)
 
     def _execute_step(self, step: MDAPStep, task: MDAPTask) -> MDAPVoteResult:
@@ -669,25 +697,25 @@ class MDAPOrchestrator:
             return step.system_prompt
 
         system_map = {
-            "content_analysis": self.team.content_analysis_system_prompt,
-            "decomposition": self.team.decomposition_system_prompt,
-            "solve": self.team.solver_system_prompt,
-            "patch": self.team.patcher_system_prompt,
-            "assemble": self.team.assembler_system_prompt,
-            "red_team": self.team.red_team_system_prompt,
-            "gold_team": self.team.gold_team_system_prompt
+            "content_analysis": getattr(self.team, "content_analysis_system_prompt", None),
+            "decomposition": getattr(self.team, "decomposition_system_prompt", None),
+            "solve": getattr(self.team, "solver_system_prompt", None),
+            "patch": getattr(self.team, "patcher_system_prompt", None),
+            "assemble": getattr(self.team, "assembler_system_prompt", None),
+            "red_team": getattr(self.team, "red_team_system_prompt", None),
+            "gold_team": getattr(self.team, "gold_team_system_prompt", None)
         }
         return system_map.get(step.task_type) or "You are a specialized AI agent. Follow the instructions precisely."
 
     def _user_prompt_for_step(self, step: MDAPStep) -> str:
         template_map = {
-            "content_analysis": self.team.content_analysis_user_prompt_template,
-            "decomposition": self.team.decomposition_user_prompt_template,
-            "solve": self.team.solver_user_prompt_template,
-            "patch": self.team.patcher_user_prompt_template,
-            "assemble": self.team.assembler_user_prompt_template,
-            "red_team": self.team.red_team_user_prompt_template,
-            "gold_team": self.team.gold_team_user_prompt_template
+            "content_analysis": getattr(self.team, "content_analysis_user_prompt_template", None),
+            "decomposition": getattr(self.team, "decomposition_user_prompt_template", None),
+            "solve": getattr(self.team, "solver_user_prompt_template", None),
+            "patch": getattr(self.team, "patcher_user_prompt_template", None),
+            "assemble": getattr(self.team, "assembler_user_prompt_template", None),
+            "red_team": getattr(self.team, "red_team_user_prompt_template", None),
+            "gold_team": getattr(self.team, "gold_team_user_prompt_template", None)
         }
         template = template_map.get(step.task_type)
         if template and "{prompt}" in template:
@@ -703,6 +731,8 @@ class MDAPOrchestrator:
         return winner_count >= max_other + k_value
 
     def _compute_k_value(self, step: MDAPStep, task: MDAPTask) -> int:
+        if getattr(self.config, "adaptive_k", False) and getattr(self, "_adaptive", None) is not None:
+            return self._adaptive.get_optimal_k_for_task(5.0 + float(step.priority), step.task_type or "general")
         base_k = max(self.config.k_min, min(self.config.k_max, int(1 + step.priority)))
         if task.target_success_rate >= 0.98:
             base_k = min(self.config.k_max, base_k + 1)
@@ -852,3 +882,340 @@ class MDAPOrchestrator:
 
             # Re-raise the exception
             raise
+
+
+# ============================================================================
+# GAP-B: MDAP performance optimization + quality assurance (doc section 1.5)
+# Production implementations of the classes sketched in the design doc.
+# ============================================================================
+
+def calculate_estimated_speedup(parallel_workers: int, task_size: int) -> float:
+    """Amdahl's-law estimated speedup, capped at the worker count."""
+    if parallel_workers <= 1:
+        return 1.0
+    parallel_portion = min(0.95, 1.0 - (1.0 / parallel_workers))
+    speedup = 1.0 / ((1.0 - parallel_portion) + (parallel_portion / parallel_workers))
+    return min(speedup * 0.9, float(parallel_workers))  # 10% overhead
+
+
+def optimize_mdap_parallelization(task_size: int, available_workers: int) -> Dict[str, Any]:
+    """Pick worker/batch/k parameters for an MDAP task of ``task_size`` steps."""
+    optimal_workers = min(max(1, available_workers), max(1, int(task_size * 0.1)))
+    optimal_batch_size = max(1, available_workers // 4)
+    manager = AdaptiveThresholdManager()
+    optimal_k = manager.get_optimal_k_for_task(float(min(10, max(0, task_size // 10))), "routine")
+    return {
+        "optimal_workers": optimal_workers,
+        "batch_size": optimal_batch_size,
+        "k_value": optimal_k,
+        "estimated_speedup": calculate_estimated_speedup(optimal_workers, task_size),
+    }
+
+
+def calculate_cache_benefit_factor(cache_stats: Dict[str, Any]) -> float:
+    """Benefit factor (<=2x) of caching from MDAPCache.get_stats()."""
+    hit_rate = float(cache_stats.get("hit_rate", 0.0))
+    cache_size = float(cache_stats.get("cache_size", 0))
+    max_size = float(cache_stats.get("max_size", 1) or 1)
+    return min(hit_rate * (1.0 + (cache_size / max_size) * 0.1), 2.0)
+
+
+class AdaptiveThresholdManager:
+    """Adapt the first-to-ahead-by-k threshold from observed outcomes (doc 1.5.4)."""
+
+    def __init__(self, initial_k: int = 3, min_k: int = 1, max_k: int = 10, target_success_rate: float = 0.95):
+        self.current_k = max(min_k, min(max_k, initial_k))
+        self.min_k, self.max_k = min_k, max_k
+        self.target_success_rate = target_success_rate
+        self.performance_history: List[Dict[str, Any]] = []
+
+    def update_threshold(self, task_result: Dict[str, Any]) -> int:
+        self.performance_history.append({
+            "success": bool(task_result.get("success", False)),
+            "confidence": float(task_result.get("confidence", 0.5)),
+            "complexity": float(task_result.get("complexity", 5.0)),
+            "timestamp": time.time(),
+        })
+        if len(self.performance_history) > 100:
+            self.performance_history = self.performance_history[-100:]
+        rate = self._calculate_recent_success_rate()
+        if rate < self.target_success_rate - 0.05:
+            self.current_k = min(self.max_k, self.current_k + 1)
+        elif rate > self.target_success_rate + 0.05:
+            self.current_k = max(self.min_k, self.current_k - 1)
+        complexity = float(task_result.get("complexity", 5.0))
+        if complexity > 7.0:
+            self.current_k = min(self.max_k, self.current_k + 1)
+        elif complexity < 3.0:
+            self.current_k = max(self.min_k, self.current_k - 1)
+        return self.current_k
+
+    def _calculate_recent_success_rate(self) -> float:
+        if not self.performance_history:
+            return 0.5
+        return sum(1 for r in self.performance_history if r["success"]) / len(self.performance_history)
+
+    def get_optimal_k_for_task(self, task_complexity: float, task_type: str) -> int:
+        multipliers = {"critical": 1.5, "routine": 0.8, "experimental": 1.2}
+        adjusted = self.current_k * multipliers.get(task_type, 1.0)
+        adjusted *= 1.0 + (max(0.0, task_complexity) / 10.0) * 0.5
+        return int(max(self.min_k, min(self.max_k, adjusted)))
+
+
+# Capability hints by model_id substring (doc 1.5.5); unknown models match all.
+_AGENT_CAPABILITIES = {
+    "gpt-4": ["critical", "complex", "analysis", "strategy"],
+    "gpt-3.5": ["routine", "simple", "fast"],
+    "claude-sonnet": ["analysis", "reasoning", "creative"],
+    "llama-3-70b": ["technical", "coding", "complex"],
+}
+
+
+class MDAPLoadBalancer:
+    """Pick the least-loaded capable agent, weighted by success + latency (doc 1.5.5)."""
+
+    def __init__(self, agents: List[Any]):
+        self.agents = list(agents)
+        self.agent_stats: Dict[str, Dict[str, float]] = {
+            str(getattr(a, "model_id", i)): {"requests": 0.0, "success_rate": 0.0, "avg_response_time": 0.0}
+            for i, a in enumerate(self.agents)
+        }
+
+    def _is_agent_capable(self, agent: Any, task_type: str) -> bool:
+        model_id = str(getattr(agent, "model_id", "")).lower()
+        for key, caps in _AGENT_CAPABILITIES.items():
+            if key in model_id:
+                return task_type in caps
+        return True  # unknown model: assume capable
+
+    def select_optimal_agent(self, task_complexity: float, task_type: str) -> Any:
+        if not self.agents:
+            raise ValueError("MDAPLoadBalancer has no agents")
+        capable = [a for a in self.agents if self._is_agent_capable(a, task_type)] or self.agents
+        total_requests = sum(s["requests"] for s in self.agent_stats.values()) or 1.0
+        best, best_score = None, -1.0
+        for agent in capable:
+            stats = self.agent_stats[str(getattr(agent, "model_id", ""))]
+            load_factor = stats["requests"] / total_requests
+            efficiency = 1.0 / (stats["avg_response_time"] + 1.0)
+            score = (1.0 - load_factor) * 0.4 + stats["success_rate"] * 0.4 + efficiency * 0.2
+            if score > best_score:
+                best, best_score = agent, score
+        return best
+
+    def update_agent_stats(self, agent_id: str, success: bool, response_time: float) -> None:
+        stats = self.agent_stats.get(agent_id)
+        if stats is None:
+            return
+        stats["requests"] += 1
+        alpha = 0.1
+        stats["success_rate"] = alpha * (1.0 if success else 0.0) + (1 - alpha) * stats["success_rate"]
+        stats["avg_response_time"] = alpha * response_time + (1 - alpha) * stats["avg_response_time"]
+
+
+def calculate_vote_entropy(vote_counts: Dict[str, int], total_votes: int) -> float:
+    """Normalized vote entropy in [0,1] (lower = stronger consensus)."""
+    if total_votes == 0 or not vote_counts:
+        return 0.0
+    entropy = 0.0
+    for count in vote_counts.values():
+        if count > 0:
+            p = count / total_votes
+            entropy -= p * _math_log2(p)
+    max_entropy = _math_log2(len(vote_counts)) if len(vote_counts) > 1 else 1.0
+    return entropy / max_entropy if max_entropy > 0 else 0.0
+
+
+def _math_log2(x: float) -> float:
+    import math
+    return math.log2(x) if x > 0 else 0.0
+
+
+def calculate_consensus_strength(vote_counts: Dict[str, int]) -> float:
+    """Margin-based consensus strength in [0,1]."""
+    if not vote_counts:
+        return 0.0
+    counts = sorted(vote_counts.values(), reverse=True)
+    if len(counts) < 2:
+        return 1.0
+    total = sum(vote_counts.values()) or 1
+    margin = (counts[0] - counts[1]) / total
+    return min(1.0, margin * 2)
+
+
+class ConvergenceMonitor:
+    """Track voting convergence/stagnation and early-termination (doc 1.5 QA.2)."""
+
+    def __init__(self, max_iterations: int = 50, min_confidence: float = 0.9):
+        self.max_iterations = max_iterations
+        self.min_confidence = min_confidence
+        self.voting_history: List[str] = []
+
+    def monitor_convergence(self, votes: List[str], current_iteration: int, k_threshold: int) -> Dict[str, Any]:
+        counts: Dict[str, int] = {}
+        for v in votes:
+            counts[v] = counts.get(v, 0) + 1
+        if not counts:
+            return {"leading_candidate": None, "confidence": 0.0, "has_achieved_k_ahead": False,
+                    "entropy": 1.0, "consensus_strength": 0.0, "is_stagnant": False,
+                    "should_terminate_early": True, "current_iteration": current_iteration}
+        leader = max(counts, key=counts.get)
+        total = len(votes)
+        confidence = counts[leader] / total
+        max_other = max((c for cand, c in counts.items() if cand != leader), default=0)
+        ahead = counts[leader] >= max_other + k_threshold
+        stagnant = self._detect_stagnation(votes)
+        return {
+            "leading_candidate": leader,
+            "confidence": confidence,
+            "has_achieved_k_ahead": ahead,
+            "entropy": calculate_vote_entropy(counts, total),
+            "consensus_strength": calculate_consensus_strength(counts),
+            "is_stagnant": stagnant,
+            "should_terminate_early": bool(confidence >= self.min_confidence or ahead or stagnant
+                                           or current_iteration >= self.max_iterations),
+            "current_iteration": current_iteration,
+        }
+
+    @staticmethod
+    def _detect_stagnation(votes: List[str]) -> bool:
+        if len(votes) < 10:
+            return False
+        recent = votes[-10:]
+        dist: Dict[str, int] = {}
+        for v in recent:
+            dist[v] = dist.get(v, 0) + 1
+        if len(dist) > len(recent) * 0.7:
+            return True
+        top = sorted(dist.values(), reverse=True)
+        return len(top) >= 2 and abs(top[0] - top[1]) <= 2
+
+
+def _token_set(text: str) -> set:
+    return set(re.findall(r"[a-z0-9_]+", (text or "").lower()))
+
+
+def _token_similarity(a: str, b: str) -> float:
+    """Jaccard token similarity (dependency-free stand-in for embedding cosine)."""
+    sa, sb = _token_set(a), _token_set(b)
+    if not sa or not sb:
+        return 0.0
+    return len(sa & sb) / len(sa | sb)
+
+
+_CAUSE_RECOMMENDATIONS = {
+    "insufficient context": "Provide more detailed context to agents",
+    "ambiguous instructions": "Clarify and be more specific in instructions",
+    "complexity mismatch": "Use more capable agents for complex tasks",
+    "domain knowledge gap": "Provide domain-specific examples or fine-tune agents",
+    "prompt injection": "Implement better prompt validation and sanitization",
+}
+
+
+class ErrorPatternAnalyzer:
+    """Cluster red-flagged outputs and recommend fixes (doc 1.5 QA.3)."""
+
+    def __init__(self, similarity_threshold: float = 0.7):
+        self.similarity_threshold = similarity_threshold
+        self.flagged_responses: List[Dict[str, Any]] = []
+
+    def analyze_error_patterns(self, flagged_responses: List[Dict[str, Any]]) -> Dict[str, Any]:
+        self.flagged_responses = list(flagged_responses)
+        clusters = self._cluster_error_patterns(flagged_responses)
+        failure_modes = [
+            {"cluster_id": cid, "size": len(items),
+             "frequency": (len(items) / len(flagged_responses)) if flagged_responses else 0.0,
+             "severity": "high" if len(items) > 10 else "medium"}
+            for cid, items in clusters.items()
+        ]
+        root_causes = {cid: self._infer_root_cause(items) for cid, items in clusters.items()}
+        recommendations = [
+            {"root_cause": root_causes[cid],
+             "failure_mode_size": str(mode["size"]),
+             "recommendation": _CAUSE_RECOMMENDATIONS.get(root_causes[cid], f"Review and improve handling of: {root_causes[cid]}"),
+             "priority": mode["severity"]}
+            for mode in failure_modes for cid in [mode["cluster_id"]]
+        ]
+        return {"pattern_clusters": clusters, "failure_modes": failure_modes,
+                "root_causes": root_causes, "recommendations": recommendations}
+
+    def _cluster_error_patterns(self, responses: List[Dict[str, Any]]) -> Dict[str, List[Dict[str, Any]]]:
+        clusters: Dict[str, List[Dict[str, Any]]] = {}
+        for resp in responses:
+            text = str(resp.get("response") or resp.get("text") or resp.get("reason", ""))
+            best_id, best_sim = None, 0.0
+            for cid, items in clusters.items():
+                rep = str(items[0].get("response") or items[0].get("text") or items[0].get("reason", ""))
+                sim = _token_similarity(text, rep)
+                if sim > best_sim and sim > self.similarity_threshold:
+                    best_id, best_sim = cid, sim
+            if best_id:
+                clusters[best_id].append(resp)
+            else:
+                clusters[f"cluster_{len(clusters)}"] = [resp]
+        return clusters
+
+    @staticmethod
+    def _infer_root_cause(items: List[Dict[str, Any]]) -> str:
+        blob = " ".join(str(i.get("reason") or i.get("response") or "") for i in items).lower()
+        if "too long" in blob or "token_limit" in blob:
+            return "complexity mismatch"
+        if "schema" in blob or "format" in blob or "missing required" in blob:
+            return "ambiguous instructions"
+        if "low_confidence" in blob:
+            return "insufficient context"
+        if "blocked_pattern" in blob or "inject" in blob:
+            return "prompt injection"
+        if "context" in blob:
+            return "insufficient context"
+        return "domain knowledge gap"
+
+
+class MDAPReliabilityMetrics:
+    """Per-agent / per-task-type reliability tracking (doc 1.5 QA.4)."""
+
+    def __init__(self):
+        self.metrics_history: List[Dict[str, Any]] = []
+        self.agent_performance: Dict[str, Dict[str, Any]] = {}
+        self.task_type_metrics: Dict[str, Dict[str, Any]] = {}
+
+    @staticmethod
+    def _blank() -> Dict[str, Any]:
+        return {"total_tasks": 0, "successful_tasks": 0, "avg_confidence": 0.0,
+                "red_flag_rate": 0.0, "avg_response_time": 0.0, "consensus_strength_avg": 0.0}
+
+    def record_task_metrics(self, task_id, task_type, agent_id, success, confidence,
+                            red_flagged, response_time, consensus_strength):
+        record = {"task_id": task_id, "task_type": task_type, "agent_id": agent_id,
+                  "success": bool(success), "confidence": float(confidence),
+                  "red_flagged": bool(red_flagged), "response_time": float(response_time),
+                  "consensus_strength": float(consensus_strength), "timestamp": time.time()}
+        self.metrics_history.append(record)
+        for store, key in ((self.agent_performance, agent_id), (self.task_type_metrics, task_type)):
+            stats = store.setdefault(key, self._blank())
+            stats["total_tasks"] += 1
+            if success:
+                stats["successful_tasks"] += 1
+            a = 0.1
+            stats["avg_confidence"] = a * record["confidence"] + (1 - a) * stats["avg_confidence"]
+            stats["red_flag_rate"] = a * (1.0 if red_flagged else 0.0) + (1 - a) * stats["red_flag_rate"]
+            stats["avg_response_time"] = a * record["response_time"] + (1 - a) * stats["avg_response_time"]
+            stats["consensus_strength_avg"] = a * record["consensus_strength"] + (1 - a) * stats["consensus_strength_avg"]
+
+    def get_reliability_report(self) -> Dict[str, Any]:
+        total = len(self.metrics_history)
+        if total == 0:
+            return {"error": "No metrics recorded yet"}
+        succ = sum(1 for m in self.metrics_history if m["success"])
+        return {
+            "overall_metrics": {
+                "total_tasks": total,
+                "success_rate": succ / total,
+                "avg_confidence": sum(m["confidence"] for m in self.metrics_history) / total,
+                "red_flag_rate": sum(1 for m in self.metrics_history if m["red_flagged"]) / total,
+                "avg_response_time": sum(m["response_time"] for m in self.metrics_history) / total,
+                "avg_consensus_strength": sum(m["consensus_strength"] for m in self.metrics_history) / total,
+            },
+            "agent_performance": dict(self.agent_performance),
+            "task_type_performance": dict(self.task_type_metrics),
+        }

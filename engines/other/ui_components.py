@@ -1063,8 +1063,10 @@ def render_manual_review_panel(decomposition_plan: DecompositionPlan) -> tuple[s
                 st.markdown("**User Overrides (Select Teams & Gauntlets)**")
                 
                 # Retrieve available teams and gauntlets for dropdown selections.
-                team_manager: TeamManager = st.session_state.team_manager
-                gauntlet_manager: GauntletManager = st.session_state.gauntlet_manager
+                # Headless (UI shim): session_state managers are absent -> fall
+                # back to file-backed managers instead of crashing on None.
+                team_manager: TeamManager = getattr(st.session_state, "team_manager", None) or TeamManager()
+                gauntlet_manager: GauntletManager = getattr(st.session_state, "gauntlet_manager", None) or GauntletManager()
                 
                 blue_teams = [t.name for t in team_manager.get_all_teams() if t.role == "Blue"]
                 red_gauntlets = [g.name for g in gauntlet_manager.get_all_gauntlets() if gauntlet_manager.get_gauntlet(g.name) and team_manager.get_team(gauntlet_manager.get_gauntlet(g.name).team_name) and team_manager.get_team(gauntlet_manager.get_gauntlet(g.name).team_name).role == "Red"]

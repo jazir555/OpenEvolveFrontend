@@ -71,7 +71,17 @@ class KnowledgeEngine:
         self.llm_client: Optional[openai.AsyncOpenAI] = None
         self.llm_client_type: Optional[str] = None
         self._setup_logger() # Setup logger before LLM init
-        asyncio.run(self._initialize_llm_client()) # Initialize LLM client asynchronously
+        # Initialize LLM client. asyncio.run() crashes (and leaks the coroutine)
+        # when __init__ runs inside a live event loop (e.g. the async workflow
+        # orchestrator's Stage 6), silently killing KnowledgeManager(). Defer
+        # to a task in that case; _ensure_llm_client() awaits it on first use.
+        self._llm_init_task = None
+        try:
+            _loop = asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(self._initialize_llm_client())
+        else:
+            self._llm_init_task = _loop.create_task(self._initialize_llm_client())
 
         self.bedrock_client: Optional[BedrockKnowledgeBaseClient] = None
         self.eks_handler: Optional[EKSKnowledgeBaseHandler] = None
@@ -159,6 +169,13 @@ class KnowledgeEngine:
             self.llm_client = None
             self.llm_client_type = None
 
+    async def _ensure_llm_client(self):
+        """Await deferred LLM init (see __init__) if it has not completed."""
+        task = getattr(self, "_llm_init_task", None)
+        if task is not None and not task.done():
+            await task
+        self._llm_init_task = None
+
     async def _call_llm(
         self,
         prompt: str,
@@ -167,6 +184,7 @@ class KnowledgeEngine:
         temperature: float = 0.3,
     ) -> str:
         """Centralized LLM call method using the initialized client."""
+        await self._ensure_llm_client()
         if not self.llm_client:
             self.logger.error("LLM client not initialized. Cannot make LLM call.")
             return "ERROR: LLM client not initialized."

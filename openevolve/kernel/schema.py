@@ -134,6 +134,22 @@ class Constraint:
     severity: str  # hard, soft
     metadata: Dict[str, Any] = field(default_factory=dict)
 
+    _VALID_TYPES = {"time", "resource", "quality", "technical", "budget",
+                    "cost", "security", "compliance", "scope", "data", "performance"}
+    _VALID_SEVERITIES = {"hard", "soft", "critical", "major", "minor"}
+
+    def validate(self) -> List[str]:
+        errors: List[str] = []
+        if not self.id:
+            errors.append("id must not be empty")
+        if not self.description:
+            errors.append("description must not be empty")
+        if self.type not in self._VALID_TYPES:
+            errors.append(f"invalid constraint type: {self.type!r}")
+        if self.severity not in self._VALID_SEVERITIES:
+            errors.append(f"invalid constraint severity: {self.severity!r}")
+        return errors
+
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
@@ -151,6 +167,18 @@ class SuccessCriterion:
     threshold: float
     validation_method: str
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def validate(self) -> List[str]:
+        errors: List[str] = []
+        if not self.id:
+            errors.append("id must not be empty")
+        if not self.description:
+            errors.append("description must not be empty")
+        if not self.metric:
+            errors.append("metric must not be empty")
+        if not (0.0 <= float(self.threshold) <= 1.0):
+            errors.append(f"threshold must be in [0, 1], got {self.threshold!r}")
+        return errors
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -190,6 +218,12 @@ class DomainContext:
     domain_knowledge: Dict[str, Any] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
 
+    def validate(self) -> List[str]:
+        errors: List[str] = []
+        if not self.domain:
+            errors.append("domain must not be empty")
+        return errors
+
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 
@@ -208,6 +242,15 @@ class ComplexityScore:
     integration_complexity: float = 0.0 # 0-10
     overall_complexity: float = 0.0 # 0-10
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def validate(self) -> List[str]:
+        errors: List[str] = []
+        for name in ("cognitive_complexity", "computational_complexity",
+                     "domain_complexity", "integration_complexity", "overall_complexity"):
+            val = float(getattr(self, name, 0.0) or 0.0)
+            if not (0.0 <= val <= 10.0):
+                errors.append(f"{name} must be in [0, 10], got {val!r}")
+        return errors
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -840,8 +883,18 @@ class KnowledgeArtifact:
 
 @dataclass
 class PerformanceMetrics:
-    """Performance metrics for workflow execution and evaluation."""
+    """Performance metrics for workflow execution and evaluation.
+
+    Implements Decomposition_Workflow.md section 5.12 (``entity_type`` /
+    ``entity_id`` / ``metrics`` / ``timestamp``) while retaining the
+    workflow-centric typed fields used by existing callers.
+    """
     workflow_id: str = ""
+    # Section 5.12 generic per-entity metrics.
+    entity_type: str = "workflow"
+    entity_id: str = ""
+    metrics: Dict[str, float] = field(default_factory=dict)
+    timestamp: Optional[datetime] = None
     execution_time: float = 0.0
     resource_usage: Dict[str, Any] = field(default_factory=dict)
     success_rate: float = 0.0
@@ -857,12 +910,33 @@ class PerformanceMetrics:
     end_time: Optional[datetime] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
 
+    def __post_init__(self):
+        if self.timestamp is None:
+            self.timestamp = self.start_time or datetime.now()
+        if not self.entity_id:
+            self.entity_id = self.workflow_id
+        if not self.metrics:
+            self.metrics = {
+                "execution_time": self.execution_time,
+                "success_rate": self.success_rate,
+                "error_count": float(self.error_count),
+                "throughput": self.throughput,
+                "latency": self.latency,
+                "accuracy": self.accuracy,
+                "efficiency": self.efficiency,
+                "quality_score": self.quality_score,
+                "reliability": self.reliability,
+                "scalability": self.scalability,
+            }
+
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
         if self.start_time:
             data['start_time'] = self.start_time.isoformat()
         if self.end_time:
             data['end_time'] = self.end_time.isoformat()
+        if self.timestamp:
+            data['timestamp'] = self.timestamp.isoformat()
         return data
 
 
@@ -950,6 +1024,87 @@ class WorkflowState:
     CrewAI_workflow_id: Optional[str] = None
     id_to_ticket_id_map: Dict[str, str] = field(default_factory=dict)
     ticket_id_to_subproblem_id_map: Dict[str, str] = field(default_factory=dict)
+
+    # Parallel evaluation width (read by workflow_engine orchestrator).
+    parallel_evaluations: int = 1
+
+    # -- CrewAI alias + integration delegation (Decomposition_Workflow.md 7.x) --
+    @property
+    def crewai_workflow_id(self) -> Optional[str]:  # type: ignore[override]
+        return self.CrewAI_workflow_id
+
+    @crewai_workflow_id.setter
+    def crewai_workflow_id(self, value: Optional[str]) -> None:
+        self.CrewAI_workflow_id = value
+
+    def get_crewai_integration(self, api_base=None, api_key=None, project_id=None):
+        """Lazily construct/cache a CrewAIIntegrationManager (None if unavailable)."""
+        cached = self.__dict__.get("_crewai_manager")
+        if cached is not None:
+            return cached
+        try:
+            from crewai_integration import CrewAIIntegrationManager  # type: ignore
+        except Exception:
+            return None
+        try:
+            manager = CrewAIIntegrationManager(api_base=api_base, api_key=api_key, project_id=project_id)
+        except Exception:
+            return None
+        self.__dict__["_crewai_manager"] = manager
+        return manager
+
+    def _crewai_delegate(self, method: str, *args, **kwargs) -> bool:
+        manager = self.__dict__.get("_crewai_manager") or self.get_crewai_integration()
+        if manager is None:
+            return False
+        fn = getattr(manager, method, None)
+        if fn is None:
+            return False
+        try:
+            fn(*args, **kwargs)
+            return True
+        except Exception:
+            return False
+
+    def sync_solution_to_crewai_ticket(self, integration_manager, sub_problem_id, solution_attempt) -> bool:
+        fn = getattr(integration_manager, "sync_solution_to_ticket", None) or getattr(integration_manager, "sync_solution_to_crewai_ticket", None)
+        if fn is None:
+            return False
+        try:
+            fn(sub_problem_id, solution_attempt)
+            return True
+        except Exception:
+            return False
+
+    def sync_critique_to_crewai_ticket(self, integration_manager, sub_problem_id, critique_report) -> bool:
+        fn = getattr(integration_manager, "sync_critique_to_ticket", None) or getattr(integration_manager, "sync_critique_to_crewai_ticket", None)
+        if fn is None:
+            return False
+        try:
+            fn(sub_problem_id, critique_report)
+            return True
+        except Exception:
+            return False
+
+    def sync_verification_to_crewai_ticket(self, integration_manager, sub_problem_id, verification_report) -> bool:
+        fn = getattr(integration_manager, "sync_verification_to_ticket", None) or getattr(integration_manager, "sync_verification_to_crewai_ticket", None)
+        if fn is None:
+            return False
+        try:
+            fn(sub_problem_id, verification_report)
+            return True
+        except Exception:
+            return False
+
+    def sync_subproblem_status_to_crewai(self, integration_manager, sub_problem_id, status, content="") -> bool:
+        fn = getattr(integration_manager, "update_subproblem_status", None) or getattr(integration_manager, "sync_subproblem_status_to_crewai", None)
+        if fn is None:
+            return False
+        try:
+            fn(sub_problem_id, status, content)
+            return True
+        except Exception:
+            return False
 
 
 # ============================================================================

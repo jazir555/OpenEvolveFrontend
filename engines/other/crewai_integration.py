@@ -296,10 +296,71 @@ class CrewAIIntegrationManager:
         """List all active teams"""
         return list(self.active_teams.keys())
 
+    def close_workflow_sync(self, workflow_state: Any) -> bool:
+        """Mark a mirrored workflow closed (called by the orchestrator on completion)."""
+        workflow_id = getattr(workflow_state, "crewai_workflow_id", None)
+        record = self.active_workflows.get(workflow_id) if workflow_id else None
+        if record is None:
+            logger.warning("close_workflow_sync: no active workflow %r", workflow_id)
+            return False
+        record["status"] = "closed"
+        record["closed_at"] = datetime.now().isoformat()
+        return True
+
     def shutdown(self):
         """Shutdown the CrewAI integration manager"""
         logger.info("Shutting down CrewAI Integration Manager")
         self.active_teams.clear()
+
+
+class SGDOrchestratorAgent:
+    """Sovereign-Grade Decomposition <-> CrewAI integration layer (doc 7.3.1).
+
+    Mirrors workflow state into CrewAI tickets: Blue teams map to
+    implementation agents, Red to validation, Gold to QA (7.2.2). The agent
+    is backend-agnostic: inject ``manager`` for offline runs, otherwise a
+    CrewAIIntegrationManager is built from the configured API base/key.
+    """
+
+    def __init__(self, crewai_api_base: str = "http://localhost:8080",
+                 openevolve_api_base: str = "", polling_interval: int = 30,
+                 api_key: Optional[str] = None, project_id: Optional[str] = None,
+                 manager: Optional[CrewAIIntegrationManager] = None):
+        self.crewai_api_base = crewai_api_base
+        self.openevolve_api_base = openevolve_api_base
+        self.polling_interval = polling_interval
+        self.api_key = api_key
+        self.project_id = project_id
+        self.running = False
+        self.manager = manager or CrewAIIntegrationManager(
+            api_base=crewai_api_base, api_key=api_key, project_id=project_id)
+
+    async def start(self):
+        """Start the orchestrator loop (polling hook; sync work via sync_once)."""
+        self.running = True
+        logger.info("SGDOrchestratorAgent started (poll=%ss)", self.polling_interval)
+
+    async def stop(self):
+        self.running = False
+        logger.info("SGDOrchestratorAgent stopped")
+
+    def sync_once(self, workflow_state: Any) -> bool:
+        """Initialize-or-close the CrewAI mirror for a workflow state."""
+        if getattr(workflow_state, "status", "") == "completed":
+            return self.manager.close_workflow_sync(workflow_state)
+        return bool(self.manager.initialize_workflow_sync(workflow_state))
+
+    def sync_solution(self, workflow_state: Any, sub_problem_id: str, solution_attempt: Any) -> bool:
+        return bool(workflow_state.sync_solution_to_crewai_ticket(self.manager, sub_problem_id, solution_attempt))
+
+    def sync_critique(self, workflow_state: Any, sub_problem_id: str, critique_report: Any) -> bool:
+        return bool(workflow_state.sync_critique_to_crewai_ticket(self.manager, sub_problem_id, critique_report))
+
+    def sync_verification(self, workflow_state: Any, sub_problem_id: str, verification_report: Any) -> bool:
+        return bool(workflow_state.sync_verification_to_crewai_ticket(self.manager, sub_problem_id, verification_report))
+
+    def close_workflow(self, workflow_state: Any) -> bool:
+        return bool(self.manager.close_workflow_sync(workflow_state))
 
 
 def setup_crewai_integration(
@@ -357,8 +418,9 @@ def execute_crewai_task(
 try:
     from crewai_client import CrewAIClient, create_crewai_client
     __all__ = ['CrewAIIntegrationManager', 'CrewAIConfig', 'TicketStatus', 'TicketType',
-               'setup_crewai_integration', 'execute_crewai_task', 'CrewAIClient', 'create_crewai_client']
+               'setup_crewai_integration', 'execute_crewai_task', 'CrewAIClient', 'create_crewai_client',
+               'SGDOrchestratorAgent']
 except ImportError:
     __all__ = ['CrewAIIntegrationManager', 'CrewAIConfig', 'TicketStatus', 'TicketType',
-               'setup_crewai_integration', 'execute_crewai_task']
+               'setup_crewai_integration', 'execute_crewai_task', 'SGDOrchestratorAgent']
     CrewAIClient = None

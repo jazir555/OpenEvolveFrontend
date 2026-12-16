@@ -177,11 +177,18 @@ class ResourceEstimationEngine:
         )
     """
 
-    def __init__(self):
+    def __init__(self, enable_gauntlet_integration: bool = False, enable_icr: bool = False, **kwargs):
         """Initialize resource estimation engine."""
         self.logger = logging.getLogger(__name__)
         self.domain_multipliers = DomainMultipliers()
         self.base_requirements = BaseResourceRequirements()
+        # ICR / gauntlet-integration state (get_gauntlet_statistics and the
+        # adaptive-multiplier paths read these unconditionally).
+        self.enable_gauntlet = bool(enable_gauntlet_integration)
+        self.enable_icr = bool(enable_icr)
+        self.icr = None
+        self.gauntlet_correlations: Dict[str, Any] = {}
+        self.adaptive_multipliers: Dict[str, float] = {}
 
     def estimate_resources(
         self,

@@ -364,10 +364,29 @@ class CritiqueInsightArtifact:
 
 @dataclass
 class PerformanceMetrics:
+    # Decomposition_Workflow.md section 5.12 generic per-entity metrics.
+    entity_type: str = "workflow"
+    entity_id: str = ""
+    metrics: Dict[str, float] = field(default_factory=dict)
+    timestamp: Optional[float] = None
+    workflow_id: str = ""
     latency_ms: float = 0.0
     throughput: float = 0.0
     error_rate: float = 0.0
     metadata: Dict[str, Any] = field(default_factory=dict)
+
+    def __post_init__(self):
+        import time as _time
+        if self.timestamp is None:
+            self.timestamp = _time.time()
+        if not self.entity_id:
+            self.entity_id = self.workflow_id
+        if not self.metrics:
+            self.metrics = {
+                "latency_ms": self.latency_ms,
+                "throughput": self.throughput,
+                "error_rate": self.error_rate,
+            }
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

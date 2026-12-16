@@ -54,6 +54,28 @@ glue_path = project_root / "glue"
 if str(glue_path) not in sys.path:
     sys.path.insert(0, str(glue_path))
 
+# Add flat engines/* script directories. Several root suites (ICR, sovereign
+# integration) import these flat modules top-level (icr_integration, ui_shim,
+# sovereign_reliability, ...). engines/other goes FIRST: its llm_utils must
+# win over knowledge_engine/llm_utils.py (inserted above), matching the
+# canonical engines/other suites' import order. Other subdirs are appended.
+_engines_other = project_root / "engines" / "other"
+if _engines_other.is_dir() and str(_engines_other) not in sys.path:
+    sys.path.insert(0, str(_engines_other))
+for _engines_sub in ("workflow", "solutions", "knowledge",
+                     "orchestration", "decomposition", "gauntlets",
+                     "teams", "quality", "validation"):
+    _engines_path = project_root / "engines" / _engines_sub
+    if _engines_path.is_dir() and str(_engines_path) not in sys.path:
+        sys.path.append(str(_engines_path))
+
+# Integration subpackages whose flat modules root suites import top-level
+# (sovereign_quality_assessment, bubblelab_mcp_client, ...).
+for _integrations_sub in ("sovereign", "bubblelabs"):
+    _integrations_path = project_root / "integrations" / _integrations_sub
+    if _integrations_path.is_dir() and str(_integrations_path) not in sys.path:
+        sys.path.append(str(_integrations_path))
+
 
 # ============================================================================
 # ENVIRONMENT CONFIGURATION - Set required defaults

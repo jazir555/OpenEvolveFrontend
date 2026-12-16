@@ -4536,6 +4536,92 @@ All decomposition-workflow systems/settings are now configurable end-to-end from
   `ResourceLimitExceeded` fails the workflow gracefully. 11 new `test_resource_manager_limits.py` tests pass
   (28 total with the engine-core suite).
 
+## 6.5 Codebase audit & gap closure (2026-12-13)
+
+A full scan of this document against the codebase (`engines/other/` canonical
+backend, `openevolve/kernel/schema.py`) found the Phase 1–3 core genuinely
+implemented (73 canonical tests passing), but eight concrete gaps. All are now
+closed with tests (99 passing across the canonical suites):
+
+- **GAP-A (§5.12 schema drift)** — `PerformanceMetrics` gained
+  `entity_type`/`entity_id`/`metrics`/`timestamp` (both schema copies);
+  `WorkflowState` gained `parallel_evaluations`, the `crewai_workflow_id`
+  alias, and lazy CrewAI sync delegation; the `workflow_structures` fallback
+  now warns instead of silently degrading.
+- **GAP-B (§1.5 MDAP perf/QA)** — `AdaptiveThresholdManager` (wired behind
+  `MDAPConfig.adaptive_k`), `MDAPLoadBalancer`, `ConvergenceMonitor`,
+  `ErrorPatternAnalyzer`, `MDAPReliabilityMetrics`, cache hit/miss stats +
+  benefit factor, and parallelization helpers landed in `mdap_engine.py`
+  (new `test_mdap_engine.py`, 10 tests; previously zero MDAP engine tests).
+- **GAP-C (MAKER recursion)** — `MakerDecomposer` implements Algorithm 4
+  `(P1, P2, C)` recursion with sequential-composition dependencies, wired
+  into Stage 1 when `maker_enabled` (single-shot fallback preserved).
+- **GAP-D (orchestrator e2e)** — `run_sovereign_workflow` was unreachable
+  headless (CrewAI hard-fail, shim "pending" forever) and never marked
+  sub-problems solved. Now: opt-in CrewAI, headless auto-approval,
+  self-healing resume, gauntlet result-key normalization, reassembly
+  direct-call fallback, plus fixes for the literal-brace reassembly bug,
+  empty-rounds `UnboundLocalError`, Enum-unsafe context JSON, missing
+  `collaboration_manager` module, and headless `None` UI managers.
+  `test_sovereign_workflow_e2e.py` drives Stages 0–6 offline (13 tests).
+- **GAP-E (§3.8 refinement)** — severity-ranked/uncertainty-widened
+  refinement plans (`_build_refinement_plan`) feed the self-healing requeue
+  when `auto_refine_enabled` is set.
+- **GAP-F (§7 CrewAI/Lean/PSV)** — `SGDOrchestratorAgent` +
+  `CrewAIIntegrationManager.close_workflow_sync` added; Lean hook is
+  None-guarded; PSV self-play is an opt-in Stage-6 hook (`psv_enabled`).
+- **GAP-G (§6.3 distributed)** — `distributed=True` / plan parallel settings
+  auto-wire generation; `OPENEVEOLVE_ENABLE_*` env vars are now overrides.
+- **GAP-H (ACE Stage 6)** — `ACEStage6Integration` now really extracts and
+  stores learned patterns via `ACEWorkflowKnowledgeExtractor` (was an echo
+  stub) and runs best-effort during Stage 6.
+
+Continuation pass (2026-12-16) verified the BubbleLab TS surface
+(`bubble-studio` `tsc --noEmit` clean; SDK contract tests against the live
+Python backend: 30 passed / 24 key-gated skips — the 2 apparent failures
+were the backend's designed 100/min rate limit, not contract violations)
+and fixed further latent bugs the broader suites exposed:
+
+- **Stage-6 extraction** — `KnowledgeEngine.__init__` called `asyncio.run()`
+  unconditionally, crashing inside the async orchestrator (primary knowledge
+  extraction never ran). LLM init is now deferred to a task when constructed
+  under a live loop; `_extract_workflow_knowledge` maps legacy artifact
+  kwargs to the kernel `KnowledgeArtifact` signature via a compat factory.
+- **Root test suites** — `tests/conftest.py` now puts the flat `engines/*`
+  dirs on `sys.path` (engines/other first, fixing the `llm_utils` shadow);
+  `tests/test_sovereign_workflow.py` staging assertions repaired to the real
+  pending→approved→completed flow (52 passed across the root sovereign/ICR/
+  evolution suites). `evolution.py` operators were literal stubs — real
+  selection/crossover/mutation + `EvolutionEngine.run` implemented;
+  `ResourceEstimationEngine` gauntlet/ICR state initialized.
+- **Self-healing semantics** — refinement-loop check corrected to
+  `count > max` (the `>=` form replanned after the first rejection, so a
+  configured loop never got its targeted re-solve); per-sub-problem gauntlet
+  resolution falls back to the global gauntlet on a manager miss instead of
+  silently skipping evaluation; targeted-feedback ID pattern accepts flat
+  `sub_N` IDs as well as `sub_N.M`.
+
+Remaining known limitation: the `[~]` docstring/performance-review item in
+§6.2 is ongoing housekeeping; there are no `Placeholder:` UI warnings left
+and MDAP caching/parallelization/distributed execution are wired (GAP-B/G).
+Combined canonical + root regression: **181 passed, 40 skipped** (single
+process; the canonical manual-review test mocks the panel for isolation
+from the root suite's global `ui_shim` replacement — panel rendering itself
+is covered by `test_ui_components.py`). Live BubbleLab contract suite
+against the Python backend with the shared `OPENEVOLVE_API_KEY`: **52
+passed, 2 skipped** (role-gated DELETEs). That run exposed and fixed:
+non-atomic gauntlet/team store writes (a truncated tenant store 500'd
+every gauntlet request — now atomic writes + quarantine-on-corrupt-load)
+and Enum-unsafe gauntlet serialization. Kernel entities
+(`Constraint`/`SuccessCriterion`/`DomainContext`/`ComplexityScore`) gained
+`validate()`; `SovereignDecompositionStrategy.decompose()` implemented
+(was a 3-line stub). Seven `test_coverage_gap_filler_7` assertions remain
+failing on a clean checkout: they assert importability of modules
+(`cache_manager`, `storage_manager`, `persistent_storage`, `helpers`,
+`constants`, `exceptions`, `quality_gate_engine`) that do not exist
+anywhere in the repo — pre-existing aspirational filler tests, unrelated
+to this workflow.
+
 ## 7.0 Integration with CrewAI Framework
 
 ### 7.1 Overview of Integration

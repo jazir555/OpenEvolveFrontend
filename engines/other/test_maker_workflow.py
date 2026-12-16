@@ -28,7 +28,7 @@ for _p in (_HERE, _REPO):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from maker_engine import run_generic_maker, MakerConfig, RedFlagRules
+from maker_engine import run_generic_maker, MakerConfig, RedFlagRules, MakerDecomposer, run_maker_decomposition  # noqa: E402
 
 
 class MockVoter:
@@ -203,3 +203,50 @@ def test_scaling_laws_returned():
     assert 0.0 <= sl["full_task_success_probability"] <= 1.0
     assert sl["required_k_for_reliability"] >= 1
     assert sl["parallelization_factor"] == sl["required_k_for_reliability"]
+
+
+# ---------------------------------------------------------------------------
+# GAP-C: MAKER recursive (P1, P2, C) decomposition (Algorithm 4)
+# ---------------------------------------------------------------------------
+def _scripted_proposer(problem, depth):
+    table = {
+        "root problem": {"atomic": False, "p1": "left part", "p2": "right part",
+                         "composition": "combine left then right", "complexity": 8},
+        "left part": {"atomic": False, "p1": "left-a", "p2": "left-b",
+                      "composition": "left-a then left-b", "complexity": 4},
+    }
+    return table.get(problem, {"atomic": True, "complexity": 2})
+
+
+def test_maker_recursive_decomposition_flattens_with_sequential_deps():
+    decomposer = MakerDecomposer(proposer=_scripted_proposer, max_depth=4)
+    root = decomposer.decompose("root problem")
+    assert not root.is_atomic
+    leaves = [leaf.problem for leaf in root.leaves()]
+    assert leaves == ["left-a", "left-b", "right part"]
+    subs = decomposer.to_sub_problem_dicts(root)
+    assert [s["id"] for s in subs] == ["sub_1.1", "sub_1.2", "sub_1.3"]
+    assert subs[0]["dependencies"] == []
+    assert subs[1]["dependencies"] == ["sub_1.1"]
+    assert subs[2]["dependencies"] == ["sub_1.1", "sub_1.2"]
+    assert all(s["metadata"]["maker_recursive"] for s in subs)
+
+
+def test_maker_decomposer_atomic_and_depth_cap():
+    decomposer = MakerDecomposer(proposer=lambda p, d: {"atomic": True})
+    root = decomposer.decompose("tiny")
+    assert root.is_atomic and len(root.leaves()) == 1
+
+    always_split = MakerDecomposer(
+        proposer=lambda p, d: {"atomic": False, "p1": p + "a", "p2": p + "b", "composition": "c"},
+        max_depth=2)
+    capped = always_split.decompose("x")
+    assert max(leaf.depth for leaf in capped.leaves()) == 2
+    assert len(capped.leaves()) == 4
+
+
+def test_run_maker_decomposition_deterministic_fallback():
+    result = run_maker_decomposition("fetch the data and then summarize it")
+    assert result["leaf_count"] == 2
+    assert result["sub_problems"][1]["dependencies"] == ["sub_1.1"]
+    assert result["tree"]["composition"]

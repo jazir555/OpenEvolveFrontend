@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 import logging
 from typing import List, Optional, Dict, Any, Callable, Union
@@ -606,7 +607,21 @@ class GauntletManager:
         """
         if os.path.exists(self.gauntlets_file):
             with open(self.gauntlets_file, "r") as f:
-                data = json.load(f)
+                try:
+                    data = json.load(f)
+                except json.JSONDecodeError as _corrupt:
+                    # A truncated store (interrupted/concurrent non-atomic write)
+                    # must not 500 every request: quarantine it and start empty.
+                    _backup = f"{self.gauntlets_file}.corrupt-{int(time.time())}"
+                    try:
+                        os.replace(self.gauntlets_file, _backup)
+                    except OSError:
+                        pass
+                    logger.warning(
+                        "Gauntlets file '%s' is corrupt (%s); backed up to '%s', starting empty.",
+                        self.gauntlets_file, _corrupt, _backup,
+                    )
+                    return {}
                 loaded_gauntlets = {}
                 for gauntlet_name, gauntlet_data in data.items():
                     rounds = []
@@ -636,8 +651,17 @@ class GauntletManager:
             gauntlet_dict['rounds'] = [r.__dict__ for r in gauntlet.rounds]
             data[name] = gauntlet_dict
 
-        with open(self.gauntlets_file, "w") as f:
-            json.dump(data, f, indent=4)
+        # Atomic write: concurrent saves must not truncate the store.
+        # Gauntlet dicts may carry Enum values (e.g. VerificationMethod);
+        # serialize them by .value so reloads stay faithful.
+        from enum import Enum as _Enum
+        _tmp = f"{self.gauntlets_file}.tmp-{os.getpid()}-{threading.get_ident()}"
+        with open(_tmp, "w") as f:
+            json.dump(data, f, indent=4,
+                      default=lambda o: o.value if isinstance(o, _Enum) else str(o))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(_tmp, self.gauntlets_file)
 
     def create_gauntlet(
         self,

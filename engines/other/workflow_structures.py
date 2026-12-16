@@ -27,7 +27,14 @@ try:
         WorkflowState,
         MathematicalDomain as WorkflowMathDomain,
     )
-except Exception:  # pragma: no cover - fallback path
+except Exception as _schema_exc:  # pragma: no cover - fallback path
+    # NEVER degrade silently: empty stubs hide schema breakage from callers.
+    import logging as _logging
+    _logging.getLogger(__name__).warning(
+        "workflow_structures: canonical openevolve.kernel.schema unavailable "
+        "(%s); using minimal fallback dataclasses. Fix the import path ASAP.",
+        _schema_exc,
+    )
     from dataclasses import dataclass, field
     from typing import Any, Dict, List, Optional
 

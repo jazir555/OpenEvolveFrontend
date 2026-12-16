@@ -47,9 +47,12 @@ class BackupManager:
         Returns:
             Backup ID
         """
-        # Use timestamp without colons for Windows compatibility
+        # Use timestamp without colons for Windows compatibility.
+        # UUID suffix: rapid successive backups must never collide on
+        # timestamp resolution and overwrite each other.
+        import uuid as _uuid
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-        backup_id = f"backup_{timestamp}"
+        backup_id = f"backup_{timestamp}_{_uuid.uuid4().hex[:8]}"
         backup_path = os.path.join(self.config.backup_dir, f'{backup_id}.backup')
 
         # Ensure backup directory exists

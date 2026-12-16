@@ -280,9 +280,10 @@ def render_batch_operations_ui(sub_problems: Dict[str, SubProblem]) -> Dict[str,
     st.subheader("🔄 Batch Operations")
     st.write("Apply changes to multiple sub-problems at once.")
     
-    # Get managers
-    team_manager: TeamManager = st.session_state.team_manager
-    gauntlet_manager: GauntletManager = st.session_state.gauntlet_manager
+    # Get managers (headless/plain-dict session_state: fall back to
+    # file-backed managers instead of crashing on missing attributes).
+    team_manager: TeamManager = getattr(st.session_state, "team_manager", None) or TeamManager()
+    gauntlet_manager: GauntletManager = getattr(st.session_state, "gauntlet_manager", None) or GauntletManager()
     
     # Selection interface
     st.write("**Select Sub-Problems:**")
