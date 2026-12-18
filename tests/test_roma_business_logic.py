@@ -7,8 +7,8 @@ Tests all newly implemented ROMA features with working code.
 
 import sys
 import asyncio
+import pytest
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parent))
 
 from datetime import datetime
 from knowledge_engine.integrations.roma_integration import (
@@ -29,6 +29,7 @@ print('='*70)
 # TEST 1: Real Hierarchical Decomposition
 # =============================================================================
 
+@pytest.mark.asyncio
 async def test_decomposition():
     print('\n[TEST 1] Real Hierarchical Problem Decomposition')
     print('-'*70)
@@ -72,6 +73,7 @@ async def test_decomposition():
 # TEST 2: Multi-Agent Problem Solving
 # =============================================================================
 
+@pytest.mark.asyncio
 async def test_solving():
     print('\n[TEST 2] Multi-Agent Atomic Problem Solving')
     print('-'*70)
@@ -136,6 +138,7 @@ async def test_solving():
 # TEST 3: Constraint-Based Verification
 # =============================================================================
 
+@pytest.mark.asyncio
 async def test_verification():
     print('\n[TEST 3] Constraint-Based Solution Verification')
     print('-'*70)
@@ -202,6 +205,7 @@ async def test_verification():
 # TEST 4: Strategy-Based Reassembly
 # =============================================================================
 
+@pytest.mark.asyncio
 async def test_reassembly():
     print('\n[TEST 4] Strategy-Based Solution Reassembly')
     print('-'*70)
@@ -269,6 +273,7 @@ async def test_reassembly():
 # TEST 5: Full ROMA Pipeline
 # =============================================================================
 
+@pytest.mark.asyncio
 async def test_full_pipeline():
     print('\n[TEST 5] Full ROMA Pipeline (Decompose -> Solve -> Verify -> Reassemble)')
     print('-'*70)

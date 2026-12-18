@@ -18,19 +18,46 @@ from ..models import DeterminismDefaults
 logger = structlog.get_logger()
 router = APIRouter()
 
-# Ensure repo root is on sys.path so determinism_stack can be imported
 _REPO_ROOT = Path(__file__).resolve().parents[4]
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.append(str(_REPO_ROOT))
 
-try:
-    from determinism_stack import (
+
+def _import_determinism_stack():
+    """Import determinism_stack without mutating sys.path at module scope.
+
+    The repo root is added to sys.path lazily (inside this function only)
+    so ``import determinism_stack`` resolves when the service runs from the
+    service directory. Also repairs the known ``pipeline.optional_import``
+    NameError by binding the canonical helper from ``determinism_stack.utils``.
+    """
+    repo_root_str = str(_REPO_ROOT)
+    if repo_root_str not in sys.path:
+        sys.path.append(repo_root_str)
+    from determinism_stack import (  # noqa: E402
         LLMConfig,
         build_llm,
         DeterminismConfig,
         DeterministicPipeline,
         HybridDeterministicSystem,
     )
+    try:
+        import determinism_stack.pipeline as _pipeline
+        import determinism_stack.utils as _utils
+
+        if not hasattr(_pipeline, "optional_import"):
+            _pipeline.optional_import = _utils.optional_import  # type: ignore[attr-defined]
+    except Exception as exc:  # pragma: no cover - defensive repair
+        logger.warning("determinism_pipeline_repair_failed", error=str(exc))
+    return LLMConfig, build_llm, DeterminismConfig, DeterministicPipeline, HybridDeterministicSystem
+
+
+try:
+    (
+        LLMConfig,
+        build_llm,
+        DeterminismConfig,
+        DeterministicPipeline,
+        HybridDeterministicSystem,
+    ) = _import_determinism_stack()
 except Exception as exc:
     logger.warning("determinism_stack_unavailable", error=str(exc))
     LLMConfig = None

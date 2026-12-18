@@ -14,7 +14,15 @@ import hashlib
 import numpy as np
 from sklearn.cluster import DBSCAN, HDBSCAN
 from sklearn.metrics.pairwise import cosine_similarity
-from sentence_transformers import SentenceTransformer
+
+try:
+    from sentence_transformers import SentenceTransformer
+    SENTENCE_TRANSFORMERS_AVAILABLE = True
+except ImportError:
+    # sentence_transformers pulls in torch (multi-second import); keep it
+    # optional so package import stays fast and works without GPU stacks.
+    SentenceTransformer = None
+    SENTENCE_TRANSFORMERS_AVAILABLE = False
 
 
 logger = logging.getLogger(__name__)
@@ -52,11 +60,14 @@ class DeduplicationEngine:
         
         # Initialize embedding model
         model_name = self.config.get('embedding_model', 'sentence-transformers/all-MiniLM-L6-v2')
-        try:
-            self.embedding_model = SentenceTransformer(model_name)
-        except Exception as e:
-            logger.error(f"Failed to initialize embedding model {model_name}: {e}")
+        if not SENTENCE_TRANSFORMERS_AVAILABLE:
             self.embedding_model = None
+        else:
+            try:
+                self.embedding_model = SentenceTransformer(model_name)
+            except Exception as e:
+                logger.error(f"Failed to initialize embedding model {model_name}: {e}")
+                self.embedding_model = None
         
         logger.info({
             "msg": "DeduplicationEngine initialized",

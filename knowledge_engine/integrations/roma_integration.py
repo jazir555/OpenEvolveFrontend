@@ -368,7 +368,7 @@ class ROMAIntegration:
             >>> # - Design data management
         """
         correlation_id = correlation_id or f"roma_decomp_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')}"
-        start_time = datetime.now(timezone.utc)
+        start_time = time.perf_counter()
 
         # Determine whether to extract entities
         effective_extract_entities = extract_entities if extract_entities is not None else \
@@ -380,7 +380,7 @@ class ROMAIntegration:
             "max_depth": max_depth or self.config["decomposer"]["max_depth"],
             "extract_entities": effective_extract_entities,
             "correlation_id": correlation_id,
-            "timestamp": start_time.isoformat()
+            "timestamp": datetime.now(timezone.utc).isoformat()
         })
 
         try:
@@ -407,7 +407,7 @@ class ROMAIntegration:
                     "strategy": self.config["decomposer"]["strategy"],
                     "branching_factor": self.config["decomposer"]["branching_factor"],
                     "atomic_confidence": is_atomic,
-                    "complexity_score": await self._calculate_complexity_score(problem)
+                    "complexity_score": self._calculate_complexity_score(problem)
                 }
             )
 
@@ -419,7 +419,7 @@ class ROMAIntegration:
                 )
                 decomposition.sub_problems = sub_problems
 
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
 
             # Update statistics
             self._stats["decompositions_performed"] += 1
@@ -472,7 +472,7 @@ class ROMAIntegration:
             return result
 
         except Exception as e:
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
 
             logger.error({
                 "msg": "ROMA problem decomposition failed",
@@ -533,7 +533,7 @@ class ROMAIntegration:
                     metadata={
                         "strategy": "atomic",
                         "atomic_confidence": 1.0,
-                        "complexity_score": await self._calculate_complexity_score(problem),
+                        "complexity_score": self._calculate_complexity_score(problem),
                         "decomposition_timestamp": datetime.now(timezone.utc).isoformat(),
                         "correlation_id": correlation_id
                     }
@@ -542,9 +542,8 @@ class ROMAIntegration:
             # Problem is decomposable - perform hierarchical decomposition
             sub_problems = await self._perform_hierarchical_decomposition(
                 problem=problem,
-                current_depth=0,
-                max_depth=max_depth,
-                correlation_id=correlation_id
+                depth=0,
+                max_depth=max_depth
             )
 
             # Extract entities if requested
@@ -574,7 +573,7 @@ class ROMAIntegration:
                     "strategy": self.config["decomposer"]["strategy"],
                     "branching_factor": self.config["decomposer"]["branching_factor"],
                     "atomic_confidence": is_atomic,
-                    "complexity_score": await self._calculate_complexity_score(problem),
+                    "complexity_score": self._calculate_complexity_score(problem),
                     "sub_problem_count": len(sub_problems),
                     "entities_extracted": len(entities),
                     "decomposition_timestamp": datetime.now(timezone.utc).isoformat(),
@@ -636,6 +635,13 @@ class ROMAIntegration:
         # Extract sub-problems using NLP analysis
         sub_problem_texts = await self._extract_sub_problems_nlp(problem)
 
+        # Honor configured branching factor: extraction may return many
+        # candidates; decomposing all of them multiplies exponentially across
+        # depth (32^5 ≈ 33M nodes for pathological inputs).
+        branching_factor = self.config["decomposer"].get("branching_factor", 3)
+        if len(sub_problem_texts) > branching_factor:
+            sub_problem_texts = sub_problem_texts[:branching_factor]
+
         if not sub_problem_texts:
             # No decomposition found, create single atomic problem
             return []
@@ -660,7 +666,7 @@ class ROMAIntegration:
                 parent_id=parent_id,
                 metadata={
                     "index": i,
-                    "complexity_score": await self._calculate_complexity_score(sub_text),
+                    "complexity_score": self._calculate_complexity_score(sub_text),
                     "extraction_method": "nlp_hierarchical"
                 }
             )
@@ -668,9 +674,15 @@ class ROMAIntegration:
 
             # Recursively decompose if not atomic
             if not sub_problem.is_atomic:
-                sub_problem.sub_problems = await self._perform_hierarchical_decomposition(
-                    sub_problem.problem, depth + 1, max_depth
-                )
+                # No-progress guard: a child that is not meaningfully smaller
+                # than its parent cannot make decomposition progress; recursing
+                # on it would spin on identical regex work.
+                if len(sub_problem.problem.strip()) >= len(problem.strip()) - 10:
+                    sub_problem.is_atomic = True
+                else:
+                    sub_problem.sub_problems = await self._perform_hierarchical_decomposition(
+                        sub_problem.problem, depth + 1, max_depth
+                    )
 
         return sub_problems
 
@@ -754,7 +766,7 @@ class ROMAIntegration:
         # 6. Default: treat as atomic if no decomposition indicators found
         return True
 
-    async def _calculate_complexity_score(self, problem: str) -> float:
+    def _calculate_complexity_score(self, problem) -> float:
         """
         Calculate problem complexity score (0.0 to 1.0).
 
@@ -763,8 +775,17 @@ class ROMAIntegration:
         - Clause count
         - Technical term density
         - Structural complexity
+
+        Accepts a problem string or a ROMADecomposition node (its problem
+        text and existing children are used).
         """
         import re
+
+        if not isinstance(problem, str):
+            # ROMADecomposition node: use its problem text; children add to
+            # structural complexity below via sub_problems count.
+            node = problem
+            problem = getattr(node, "problem", "") or ""
 
         score = 0.0
 
@@ -871,13 +892,24 @@ class ROMAIntegration:
 
         # Strategy 4: Action-object decomposition
         # Pattern: [action verb] [object] [preposition] [details]
-        action_pattern = r'([A-Z][^.]*?(?:design|implement|create|build|develop|test|verify|deploy)[^.]*?)(?=\s+(?:and|or|;|$|\.))'
-        actions = re.finditer(action_pattern, problem, re.IGNORECASE | re.MULTILINE)
-
-        for match in actions:
-            action_text = match.group(1).strip()
-            if action_text and len(action_text) > 10:
-                sub_problems.append(action_text)
+        # Bounded window: the unbounded [^.]*? form caused catastrophic
+        # backtracking on long inputs (minutes of spin per call).
+        max_action_window = 500
+        action_verbs = r"design|implement|create|build|develop|test|verify|deploy"
+        for verb_match in re.finditer(action_verbs, problem, re.IGNORECASE):
+            start = max(0, verb_match.start() - 200)
+            window = problem[start:verb_match.start() + max_action_window]
+            seg = re.match(
+                r"[A-Z][^.]*?" + verb_match.group(0) + r"[^.]*",
+                window,
+                re.IGNORECASE,
+            )
+            if seg:
+                action_text = seg.group(0).strip()
+                if action_text and len(action_text) > 10:
+                    sub_problems.append(action_text)
+            if len(sub_problems) >= 32:  # Branching cap
+                break
 
         if sub_problems:
             return sub_problems
@@ -899,6 +931,25 @@ class ROMAIntegration:
                 unique_problems.append(sp)
 
         return unique_problems
+
+    async def _simulate_decomposition(
+        self,
+        problem: str,
+        depth: int = 0,
+        max_depth: int = 3
+    ) -> List[str]:
+        """
+        Simulate a decomposition pass for a problem.
+
+        Returns the extracted sub-problem texts using the same NLP analysis as
+        the hierarchical decomposition; when no structural decomposition is
+        found, returns the problem itself as a single atomic entry.
+        """
+        sub_texts = await self._extract_sub_problems_nlp(problem)
+        if not sub_texts:
+            sub_texts = [problem]
+        branching_factor = self.config["decomposer"].get("branching_factor", 3)
+        return sub_texts[:branching_factor]
 
     async def _solve_with_agent_strategy(
         self,
@@ -2158,14 +2209,14 @@ class ROMAIntegration:
             >>> result = await roma.solve_atomic(atomic)
         """
         correlation_id = correlation_id or f"roma_solve_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')}"
-        start_time = datetime.now(timezone.utc)
+        start_time = time.perf_counter()
 
         logger.info({
             "msg": "Starting ROMA atomic problem solving",
             "problem_id": subproblem.decomposition_id,
             "problem_length": len(subproblem.problem),
             "correlation_id": correlation_id,
-            "timestamp": start_time.isoformat()
+            "timestamp": datetime.now(timezone.utc).isoformat()
         })
 
         try:
@@ -2176,7 +2227,7 @@ class ROMAIntegration:
                 correlation_id=correlation_id
             )
 
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
 
             # Update statistics
             self._stats["problems_solved"] += 1
@@ -2208,7 +2259,7 @@ class ROMAIntegration:
             return result
 
         except Exception as e:
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
 
             logger.error({
                 "msg": "ROMA atomic problem solving failed",
@@ -2257,14 +2308,14 @@ class ROMAIntegration:
             >>> result = await roma.verify_solution(solution, requirements)
         """
         correlation_id = correlation_id or f"roma_verify_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')}"
-        start_time = datetime.now(timezone.utc)
+        start_time = time.perf_counter()
 
         logger.info({
             "msg": "Starting ROMA solution verification",
             "solution_id": solution.solution_id,
             "requirements": list(requirements.keys()),
             "correlation_id": correlation_id,
-            "timestamp": start_time.isoformat()
+            "timestamp": datetime.now(timezone.utc).isoformat()
         })
 
         try:
@@ -2275,7 +2326,7 @@ class ROMAIntegration:
                 correlation_id=correlation_id
             )
 
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
 
             # Update statistics
             self._stats["verifications_performed"] += 1
@@ -2309,7 +2360,7 @@ class ROMAIntegration:
             return result
 
         except Exception as e:
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
 
             logger.error({
                 "msg": "ROMA solution verification failed",
@@ -2356,7 +2407,7 @@ class ROMAIntegration:
             >>> result = await roma.reassemble_solution(solutions, strategy="merge")
         """
         correlation_id = correlation_id or f"roma_reassemble_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')}"
-        start_time = datetime.now(timezone.utc)
+        start_time = time.perf_counter()
 
         # Determine whether to store as knowledge
         effective_store_knowledge = store_as_knowledge if store_as_knowledge is not None else \
@@ -2368,7 +2419,7 @@ class ROMAIntegration:
             "strategy": strategy or self.config["reassembler"]["type"],
             "store_as_knowledge": effective_store_knowledge,
             "correlation_id": correlation_id,
-            "timestamp": start_time.isoformat()
+            "timestamp": datetime.now(timezone.utc).isoformat()
         })
 
         try:
@@ -2381,7 +2432,7 @@ class ROMAIntegration:
                 correlation_id=correlation_id
             )
 
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
 
             # Update statistics
             self._stats["reassemblies_performed"] += 1
@@ -2434,7 +2485,7 @@ class ROMAIntegration:
             return result
 
         except Exception as e:
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
 
             logger.error({
                 "msg": "ROMA solution reassembly failed",
@@ -2480,14 +2531,14 @@ class ROMAIntegration:
             >>> results = await roma.batch_decompose(problems, max_depth=3)
         """
         correlation_id = correlation_id or f"roma_batch_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S_%f')}"
-        start_time = datetime.now(timezone.utc)
+        start_time = time.perf_counter()
 
         logger.info({
             "msg": "Starting ROMA batch decomposition",
             "problems_count": len(problems),
             "max_depth": max_depth or self.config["decomposer"]["max_depth"],
             "correlation_id": correlation_id,
-            "timestamp": start_time.isoformat()
+            "timestamp": datetime.now(timezone.utc).isoformat()
         })
 
         try:
@@ -2540,7 +2591,7 @@ class ROMAIntegration:
                     else:
                         results.append(result)
 
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
             successful_count = sum(1 for r in results if r.success)
 
             logger.info({
@@ -2555,7 +2606,7 @@ class ROMAIntegration:
             return results
 
         except asyncio.TimeoutError:
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
 
             logger.error({
                 "msg": "ROMA batch decomposition timed out",
@@ -2581,7 +2632,7 @@ class ROMAIntegration:
             return error_results
 
         except Exception as e:
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
 
             logger.error({
                 "msg": "ROMA batch decomposition failed",
@@ -2628,12 +2679,12 @@ class ROMAIntegration:
             >>> # Returns entities like:
             >>> # [{"id": "e1", "type": "concept", "name": "API Gateway", ...}]
         """
-        start_time = datetime.now(timezone.utc)
+        start_time = time.perf_counter()
 
         logger.info({
             "msg": "Extracting knowledge entities from ROMA decomposition",
             "decomposition_id": decomposition.decomposition.decomposition_id if decomposition.decomposition else None,
-            "timestamp": start_time.isoformat()
+            "timestamp": datetime.now(timezone.utc).isoformat()
         })
 
         try:
@@ -2651,7 +2702,7 @@ class ROMAIntegration:
             if decomposition.decomposition:
                 entities.extend(self._extract_from_decomposition_node(decomposition.decomposition))
 
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
 
             # Update statistics
             self._stats["entities_extracted"] += len(entities)
@@ -2790,12 +2841,12 @@ class ROMAIntegration:
             >>> artifact_id = await roma.store_solution_as_knowledge(result)
             >>> print(f"Stored as artifact: {artifact_id}")
         """
-        start_time = datetime.now(timezone.utc)
+        start_time = time.perf_counter()
 
         logger.info({
             "msg": "Storing ROMA solution as knowledge artifact",
             "solution_count": len(solution.solutions),
-            "timestamp": start_time.isoformat()
+            "timestamp": datetime.now(timezone.utc).isoformat()
         })
 
         try:
@@ -2868,7 +2919,7 @@ class ROMAIntegration:
                     "timestamp": datetime.now(timezone.utc).isoformat()
                 })
 
-            processing_time_ms = (datetime.now(timezone.utc) - start_time).total_seconds() * 1000
+            processing_time_ms = ((time.perf_counter() - start_time) * 1000.0)
 
             # Update statistics
             self._stats["solutions_stored"] += 1

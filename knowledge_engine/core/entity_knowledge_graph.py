@@ -72,6 +72,8 @@ class EntityKnowledgeGraph:
         """
         self._entities: Dict[str, Entity] = {}
         self._relationships: List[Relationship] = []
+        # O(1) duplicate detection index: (source, target, type, props_hash)
+        self._relationship_keys: Set[Tuple[str, str, str]] = set()
         self._entity_types: Dict[str, Set[str]] = {}  # entity_type -> set of entity names
         self._lock = RLock()  # Use RLock (reentrant) to allow nested lock acquisition
         self._async_lock: Optional[asyncio.Lock] = None  # Lazy initialization
@@ -100,6 +102,11 @@ class EntityKnowledgeGraph:
             message: Log message
             **kwargs: Additional context
         """
+        log_func = getattr(logger, level, logger.info)
+        if not logger.isEnabledFor(getattr(logging, level.upper(), logging.INFO)):
+            # Skip dict/JSON construction entirely when nothing will consume it.
+            return
+
         log_data = {
             "msg": message,
             "correlation_id": self._correlation_id,
@@ -107,7 +114,6 @@ class EntityKnowledgeGraph:
             **kwargs
         }
 
-        log_func = getattr(logger, level, logger.info)
         log_func(json.dumps(log_data))
 
     @property
@@ -233,7 +239,7 @@ class EntityKnowledgeGraph:
                         self._entity_types[entity_type] = set()
                     self._entity_types[entity_type].add(name)
 
-                    self._log("info", f"Added entity: {name}", entity_type=entity_type)
+                    self._log("debug", f"Added entity: {name}", entity_type=entity_type)
                     return True
 
         except Exception as e:
@@ -300,7 +306,7 @@ class EntityKnowledgeGraph:
                         self._entity_types[entity_type] = set()
                     self._entity_types[entity_type].add(name)
 
-                    self._log("info", f"Added entity: {name}", entity_type=entity_type)
+                    self._log("debug", f"Added entity: {name}", entity_type=entity_type)
                     return True
 
         except Exception as e:
@@ -375,14 +381,17 @@ class EntityKnowledgeGraph:
                     properties=attributes
                 )
 
-                if new_rel in self._relationships:
+                rel_key = (new_rel.source_entity_id, new_rel.target_entity_id,
+                           new_rel.relationship_type.value if isinstance(new_rel.relationship_type, Enum) else new_rel.relationship_type)
+                if rel_key in self._relationship_keys:
                     self._log("debug", f"Relationship already exists: {source} -> {target}")
                     return True  # Idempotent - success even if exists
 
                 # Add relationship
                 self._relationships.append(new_rel)
+                self._relationship_keys.add(rel_key)
 
-                self._log("info", f"Added relationship: {source} -> {target}",
+                self._log("debug", f"Added relationship: {source} -> {target}",
                           relation_type=rel_type)
                 return True
 
@@ -441,14 +450,17 @@ class EntityKnowledgeGraph:
                     properties=attributes
                 )
 
-                if new_rel in self._relationships:
+                rel_key = (new_rel.source_entity_id, new_rel.target_entity_id,
+                           new_rel.relationship_type.value if isinstance(new_rel.relationship_type, Enum) else new_rel.relationship_type)
+                if rel_key in self._relationship_keys:
                     self._log("debug", f"Relationship already exists: {source} -> {target}")
                     return True  # Idempotent - success even if exists
 
                 # Add relationship
                 self._relationships.append(new_rel)
+                self._relationship_keys.add(rel_key)
 
-                self._log("info", f"Added relationship: {source} -> {target}",
+                self._log("debug", f"Added relationship: {source} -> {target}",
                           relation_type=rel_type)
                 return True
 
@@ -858,6 +870,7 @@ class EntityKnowledgeGraph:
                 # Clear existing data
                 self._entities.clear()
                 self._relationships.clear()
+                self._relationship_keys.clear()
                 self._entity_types.clear()
 
                 # Load entities using unified model
@@ -874,6 +887,8 @@ class EntityKnowledgeGraph:
                 for rel_data in data.get("relationships", []):
                     rel = Relationship.from_dict(rel_data)
                     self._relationships.append(rel)
+                    rel_t = rel.relationship_type.value if isinstance(rel.relationship_type, Enum) else rel.relationship_type
+                    self._relationship_keys.add((rel.source_entity_id, rel.target_entity_id, rel_t))
 
             self._log("info", "Graph loaded from JSON",
                      entity_count=len(self._entities),
@@ -904,6 +919,7 @@ class EntityKnowledgeGraph:
                 # Clear existing data
                 self._entities.clear()
                 self._relationships.clear()
+                self._relationship_keys.clear()
                 self._entity_types.clear()
 
                 # Load entities using unified model
@@ -920,6 +936,8 @@ class EntityKnowledgeGraph:
                 for rel_data in data.get("relationships", []):
                     rel = Relationship.from_dict(rel_data)
                     self._relationships.append(rel)
+                    rel_t = rel.relationship_type.value if isinstance(rel.relationship_type, Enum) else rel.relationship_type
+                    self._relationship_keys.add((rel.source_entity_id, rel.target_entity_id, rel_t))
 
             self._log("info", "Graph loaded from JSON",
                      entity_count=len(self._entities),
@@ -974,6 +992,7 @@ class EntityKnowledgeGraph:
         with self._lock:
             self._entities.clear()
             self._relationships.clear()
+            self._relationship_keys.clear()
             self._entity_types.clear()
 
             self._log("info", "Graph cleared")
@@ -983,6 +1002,7 @@ class EntityKnowledgeGraph:
         async with self._get_async_lock():
             self._entities.clear()
             self._relationships.clear()
+            self._relationship_keys.clear()
             self._entity_types.clear()
 
             self._log("info", "Graph cleared")

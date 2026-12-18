@@ -50,6 +50,7 @@ class TestCrewAIHub:
         import shutil
         shutil.rmtree(self.temp_dir, ignore_errors=True)
     
+    @pytest.mark.asyncio
     async def test_hub_initialization(self):
         """Test CrewAI Hub initialization."""
         assert self.hub is not None
@@ -60,6 +61,7 @@ class TestCrewAIHub:
         assert self.hub.integration is not None
         assert self.hub.delegation_manager is not None
     
+    @pytest.mark.asyncio
     async def test_execute_workflow(self):
         """Test workflow execution."""
         result = await self.hub.execute_workflow(
@@ -72,6 +74,7 @@ class TestCrewAIHub:
         # but it should at least return a dictionary
         assert isinstance(result, dict)
     
+    @pytest.mark.asyncio
     async def test_get_workflow_state(self):
         """Test getting workflow state."""
         # Create a dummy workflow ID
@@ -95,6 +98,7 @@ class TestCrewAIHub:
         assert retrieved_state.workflow_id == workflow_id
         assert retrieved_state.problem_statement == "Test problem"
     
+    @pytest.mark.asyncio
     async def test_list_workflows(self):
         """Test listing workflows."""
         # Create a test workflow
@@ -113,6 +117,7 @@ class TestCrewAIHub:
         assert workflow_id in workflows
         assert len(workflows) >= 1
     
+    @pytest.mark.asyncio
     async def test_get_workflow_metrics(self):
         """Test getting workflow metrics."""
         # Create a test workflow
@@ -216,12 +221,14 @@ class TestCrewAIClient:
         import shutil
         shutil.rmtree(self.temp_dir, ignore_errors=True)
     
+    @pytest.mark.asyncio
     async def test_client_initialization(self):
         """Test CrewAI client initialization."""
         assert self.client is not None
         assert self.client.state_storage_dir == self.temp_dir
         assert self.client.unified_flow is not None
     
+    @pytest.mark.asyncio
     async def test_execute_workflow(self):
         """Test workflow execution via client."""
         result = await self.client.execute_workflow(
@@ -252,6 +259,7 @@ class TestCrewAIUnifiedFlow:
         import shutil
         shutil.rmtree(self.temp_dir, ignore_errors=True)
     
+    @pytest.mark.asyncio
     async def test_phase_1_setup(self):
         """Test Phase 1 setup."""
         result = await self.flow.phase_1_setup(
@@ -264,6 +272,7 @@ class TestCrewAIUnifiedFlow:
         assert result["phase"] == 1
         assert "status" in result
     
+    @pytest.mark.asyncio
     async def test_execute_full_workflow(self):
         """Test full workflow execution."""
         result = await self.flow.execute_full_workflow(
@@ -280,6 +289,7 @@ class TestCrewAIUnifiedFlow:
 class TestCrewAIAPIRoutes:
     """Test API routes functionality."""
     
+    @pytest.mark.asyncio
     async def test_execute_crewai_task_endpoint(self):
         """Test the execute task endpoint."""
         request = CrewAITaskRequest(
@@ -301,6 +311,7 @@ class TestCrewAIAPIRoutes:
             # The exact return format may vary depending on the implementation
             assert result is not None
     
+    @pytest.mark.asyncio
     async def test_list_workflows_endpoint(self):
         """Test the list workflows endpoint."""
         result = list_crewai_workflows_endpoint(status=None)
@@ -309,6 +320,7 @@ class TestCrewAIAPIRoutes:
         assert "workflows" in result
         assert "count" in result
     
+    @pytest.mark.asyncio
     async def test_get_status_endpoint(self):
         """Test the status endpoint."""
         result = get_crewai_status_endpoint()
@@ -330,6 +342,7 @@ class TestIntegrationScenarios:
         import shutil
         shutil.rmtree(self.temp_dir, ignore_errors=True)
     
+    @pytest.mark.asyncio
     async def test_complete_workflow_scenario(self):
         """Test a complete workflow scenario from start to finish."""
         # Initialize hub
@@ -357,6 +370,7 @@ class TestIntegrationScenarios:
         
         hub.cleanup()
     
+    @pytest.mark.asyncio
     async def test_state_persistence_scenario(self):
         """Test state persistence across different operations."""
         # Initialize state manager

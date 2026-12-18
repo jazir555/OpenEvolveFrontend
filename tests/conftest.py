@@ -54,6 +54,45 @@ glue_path = project_root / "glue"
 if str(glue_path) not in sys.path:
     sys.path.insert(0, str(glue_path))
 
+# Add integrations/z3 to path: standalone script-style tests there
+# (test_enhancement_3_advanced_nl, test_z3_lean_invention_planner_integration,
+# test_enhancement_4_distributed_z3) import flat modules like
+# advanced_nl_to_z3_converter / z3_to_lean_invention_integration.
+z3_integration_path = project_root / "integrations" / "z3"
+if str(z3_integration_path) not in sys.path:
+    sys.path.append(str(z3_integration_path))
+
+# Additional flat integration dirs imported top-level by root test modules
+# (crewai_hub, openevolve_bubblelabs_plugin, roma_openevolve_integration).
+# Appended (not inserted) so prioritized paths above always win.
+for _extra_dir in (
+    project_root / "integrations" / "crewai",
+    project_root / "integrations" / "openevolve",
+    project_root / "integrations" / "roma",
+):
+    if _extra_dir.is_dir() and str(_extra_dir) not in sys.path:
+        sys.path.append(str(_extra_dir))
+
+# Additional flat engine dirs imported top-level by root test modules
+# (mdap_maker_gauntlet_integration, invention_planner_structures, logging_util).
+for _extra_dir in (
+    project_root / "engines" / "mcts_mdap",
+    project_root / "engines" / "e2e_invention",
+    project_root / "engines" / "observability",
+):
+    if _extra_dir.is_dir() and str(_extra_dir) not in sys.path:
+        sys.path.append(str(_extra_dir))
+
+# Standalone script-style "tests": their whole body runs at import and ends in
+# sys.exit(), so collecting them under pytest raises SystemExit (collection
+# error / INTERNALERROR). They are meant to be run directly, e.g.
+#   python tests/test_enhancement_3_advanced_nl.py
+collect_ignore = [
+    "test_enhancement_3_advanced_nl.py",
+    "test_enhancement_4_distributed_z3.py",
+    "test_z3_lean_invention_planner_integration.py",
+]
+
 # Add flat engines/* script directories. Several root suites (ICR, sovereign
 # integration) import these flat modules top-level (icr_integration, ui_shim,
 # sovereign_reliability, ...). engines/other goes FIRST: its llm_utils must

@@ -32,12 +32,28 @@ except ImportError:
     DSPY_AVAILABLE = False
     dspy = None
 
-try:
-    from sentence_transformers import SentenceTransformer
-    SENTENCE_TRANSFORMERS_AVAILABLE = True
-except ImportError:
-    SENTENCE_TRANSFORMERS_AVAILABLE = False
-    SentenceTransformer = None
+# Deferred import: sentence_transformers pulls in torch, whose DLL load
+# is slow and has deadlocked under pytest on Windows when triggered at
+# import time. Resolve on first use instead.
+import importlib
+
+def _load_sentence_transformer():
+    global SentenceTransformer, SENTENCE_TRANSFORMERS_AVAILABLE
+    if SentenceTransformer is None and not _ST_LOAD_ATTEMPTED[0]:
+        _ST_LOAD_ATTEMPTED[0] = True
+        try:
+            SentenceTransformer = importlib.import_module(
+                "sentence_transformers"
+            ).SentenceTransformer
+            SENTENCE_TRANSFORMERS_AVAILABLE = True
+        except Exception:
+            SentenceTransformer = None
+            SENTENCE_TRANSFORMERS_AVAILABLE = False
+    return SentenceTransformer
+
+_ST_LOAD_ATTEMPTED = [False]
+SentenceTransformer = None
+SENTENCE_TRANSFORMERS_AVAILABLE = False
 
 try:
     import numpy as np
@@ -165,10 +181,11 @@ class ExtractionPipeline:
         
         # Initialize embedding model for deduplication
         self.embedding_model = None
-        if SENTENCE_TRANSFORMERS_AVAILABLE:
+        _st = _load_sentence_transformer()
+        if _st is not None:
             try:
                 model_name = self.config.get('embedding_model', 'sentence-transformers/all-MiniLM-L6-v2')
-                self.embedding_model = SentenceTransformer(model_name)
+                self.embedding_model = _st(model_name)
             except Exception as e:
                 logger.warning(f"Could not initialize embedding model {model_name}: {e}")
         
