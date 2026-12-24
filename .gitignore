@@ -50,3 +50,5 @@ DeepKE_repo
 lean_workspace/mathlib_project/.lake/packages/mathlib
 smart contracts/ssv-insolvency-poc/lib/openzeppelin-contracts
 lean_workspace/mathlib_project/.lake/packages/mathlib
+sovereign_decomposition.db
+sovereign_decomposition.db

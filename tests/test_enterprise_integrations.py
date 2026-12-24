@@ -483,13 +483,17 @@ class TestAPIKeyManager(unittest.TestCase):
             from api_key_manager import APIKeyManager
             
             manager = APIKeyManager()
-            key = manager.generate_key(
+            from api_key_manager import APIKeyType
+            api_key_obj, key = manager.create_key(
                 name='test_key',
+                key_type=APIKeyType.OPENEVOLVE,
+                user_id='test_user',
+                created_by='test_admin',
                 permissions=['read', 'write']
             )
             
             self.assertIsNotNone(key)
-            self.assertTrue(key.startswith('oe_'))
+            self.assertTrue(key.startswith('sk-'))
         except ImportError:
             self.skipTest("api_key_manager module not available")
     
@@ -511,9 +515,15 @@ class TestAPIKeyManager(unittest.TestCase):
             from api_key_manager import APIKeyManager
             
             manager = APIKeyManager()
-            key = manager.generate_key(name='revoke_test')
+            from api_key_manager import APIKeyType
+            api_key_obj, key = manager.create_key(
+                name='revoke_test',
+                key_type=APIKeyType.OPENEVOLVE,
+                user_id='test_user',
+                created_by='test_admin'
+            )
             
-            revoked = manager.revoke_key(key)
+            revoked = manager.revoke_key(api_key_obj.id, 'test_user')
             self.assertTrue(revoked)
         except ImportError:
             self.skipTest("APIKeyManager not available")

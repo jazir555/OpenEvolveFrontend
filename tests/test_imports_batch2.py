@@ -13,11 +13,11 @@ from pathlib import Path
 from datetime import datetime
 
 # Configuration
-CORE_PROJECTS_DIR = Path("c:/Users/mmeadow/Documents/OpenEvolve/Frontend/core-projects")
-REPORT_PATH = Path("c:/Users/mmeadow/Documents/OpenEvolve/Frontend/import_test_batch2.json")
+CORE_PROJECTS_DIR = Path(__file__).resolve().parent.parent / "core-projects"
+REPORT_PATH = Path(__file__).resolve().parent.parent / "import_test_batch2.json"
 
 # Add project root and core-projects to sys.path for proper imports
-PROJECT_ROOT = Path("c:/Users/mmeadow/Documents/OpenEvolve/Frontend")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(CORE_PROJECTS_DIR))
 
@@ -82,7 +82,7 @@ def get_module_name(file_path, base_dir):
         return None
 
 
-def test_import_file(file_path, base_dir):
+def check_import_file(file_path, base_dir):
     """Test importing a single Python file."""
     relative_path = str(file_path.relative_to(PROJECT_ROOT))
     
@@ -182,7 +182,7 @@ def main():
         if i % 100 == 0 or i == 1:
             print(f"Progress: {i}/{len(python_files)} files tested...")
         
-        success, error = test_import_file(file_path, CORE_PROJECTS_DIR)
+        success, error = check_import_file(file_path, CORE_PROJECTS_DIR)
         
         if success:
             results["successful_imports"] += 1

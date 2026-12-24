@@ -17,11 +17,11 @@ warnings.filterwarnings('ignore')
 os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 
 # Configuration
-CORE_PROJECTS_DIR = Path("c:/Users/mmeadow/Documents/OpenEvolve/Frontend/core-projects")
-REPORT_PATH = Path("c:/Users/mmeadow/Documents/OpenEvolve/Frontend/import_test_batch2.json")
+CORE_PROJECTS_DIR = Path(__file__).resolve().parent.parent / "core-projects"
+REPORT_PATH = Path(__file__).resolve().parent.parent / "import_test_batch2.json"
 
 # Add paths for imports
-PROJECT_ROOT = Path("c:/Users/mmeadow/Documents/OpenEvolve/Frontend")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(CORE_PROJECTS_DIR))
 
@@ -77,7 +77,7 @@ def get_all_python_files(directory):
     return python_files
 
 
-def test_import_file(file_path):
+def check_import_file(file_path):
     """Test importing a single Python file using compile/exec approach."""
     try:
         # Read and compile the file to catch syntax errors
@@ -186,7 +186,7 @@ def main():
         if i % 100 == 0 or i == 1:
             print(f"Progress: {i}/{len(python_files)} files tested ({100*i//len(python_files)}%)...")
         
-        success, error = test_import_file(file_path)
+        success, error = check_import_file(file_path)
         
         if success:
             results["successful_imports"] += 1

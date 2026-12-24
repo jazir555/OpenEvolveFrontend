@@ -31,11 +31,11 @@ os.environ['PYTHONDONTWRITEBYTECODE'] = '1'
 os.environ['PYTEST_CURRENT_TEST'] = ''  # Trick pytest into thinking it's running
 
 # Configuration
-CORE_PROJECTS_DIR = Path("c:/Users/mmeadow/Documents/OpenEvolve/Frontend/core-projects")
-REPORT_PATH = Path("c:/Users/mmeadow/Documents/OpenEvolve/Frontend/import_test_batch2.json")
+CORE_PROJECTS_DIR = Path(__file__).resolve().parent.parent / "core-projects"
+REPORT_PATH = Path(__file__).resolve().parent.parent / "import_test_batch2.json"
 
 # Add paths for imports
-PROJECT_ROOT = Path("c:/Users/mmeadow/Documents/OpenEvolve/Frontend")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # Results tracking
 results = {
@@ -90,7 +90,7 @@ def get_all_python_files(directory):
     return python_files
 
 
-def test_import_file(file_path):
+def check_import_file(file_path):
     """Test importing a single Python file using compile approach."""
     try:
         # Read the file
@@ -157,7 +157,7 @@ def main():
             except ValueError:
                 relative_path = str(file_path)
             
-            success, error = test_import_file(file_path)
+            success, error = check_import_file(file_path)
             
             if success:
                 results["successful_imports"] += 1

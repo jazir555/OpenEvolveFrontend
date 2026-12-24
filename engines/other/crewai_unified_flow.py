@@ -328,7 +328,7 @@ class CrewAIUnifiedFlow:
         # Route to appropriate execution method
         if execution_method == ExecutionMethod.ROMA_MDAP_MAKER:
             if ROMA_MDAP_MAKER_BRIDGE_AVAILABLE and roma_mdap_maker_phase_1_setup:
-                result = await roma_mdap_maker_phase_1_setup(
+                result = roma_mdap_maker_phase_1_setup(
                     problem_statement=problem_statement,
                     reliability_config=reliability_config,
                     **kwargs
@@ -339,7 +339,7 @@ class CrewAIUnifiedFlow:
 
         if execution_method == ExecutionMethod.ROMA:
             if ROMA_BRIDGE_AVAILABLE and roma_phase_1_setup:
-                result = await roma_phase_1_setup(
+                result = roma_phase_1_setup(
                     problem_statement=problem_statement,
                     max_depth=roma_max_depth,
                     execution_mode=roma_execution_mode,
@@ -383,7 +383,7 @@ class CrewAIUnifiedFlow:
 
         if execution_method == ExecutionMethod.TRADITIONAL:
             if DECOMPOSITION_BRIDGE_AVAILABLE and decomposition_phase_1_setup:
-                result = await decomposition_phase_1_setup(
+                result = decomposition_phase_1_setup(
                     problem_statement=problem_statement,
                     problem_type=problem_type,
                     domain=domain,
@@ -674,9 +674,9 @@ class CrewAIUnifiedFlow:
         )
 
         if method == ExecutionMethod.ROMA_MDAP_MAKER and ROMA_MDAP_MAKER_BRIDGE_AVAILABLE:
-            return await roma_mdap_maker_phase_3_critique(solutions, **kwargs)
+            return roma_mdap_maker_phase_3_critique(solutions, **kwargs)
         if method == ExecutionMethod.ROMA and ROMA_BRIDGE_AVAILABLE:
-            return await roma_phase_3_critique(solutions, **kwargs)
+            return roma_phase_3_critique(solutions, **kwargs)
         if method == ExecutionMethod.DATAPIZZA and DATAPIZZA_BRIDGE_AVAILABLE:
             return await datapizza_phase_3_critique(solutions, **kwargs)
         if method == ExecutionMethod.CLAUDIOMIRO and CLAUDIOMIRO_BRIDGE_AVAILABLE and CLAUDIOMIRO_AVAILABLE:
@@ -771,9 +771,9 @@ class CrewAIUnifiedFlow:
         )
 
         if method == ExecutionMethod.ROMA_MDAP_MAKER and ROMA_MDAP_MAKER_BRIDGE_AVAILABLE:
-            return await roma_mdap_maker_phase_4_verify(solutions, **kwargs)
+            return roma_mdap_maker_phase_4_verify(solutions, **kwargs)
         if method == ExecutionMethod.ROMA and ROMA_BRIDGE_AVAILABLE:
-            return await roma_phase_4_verify(solutions, **kwargs)
+            return roma_phase_4_verify(solutions, **kwargs)
         if method == ExecutionMethod.DATAPIZZA and DATAPIZZA_BRIDGE_AVAILABLE:
             return await datapizza_phase_4_verify(
                 solutions=solutions,
@@ -877,9 +877,9 @@ class CrewAIUnifiedFlow:
         )
 
         if method == ExecutionMethod.ROMA_MDAP_MAKER and ROMA_MDAP_MAKER_BRIDGE_AVAILABLE:
-            return await roma_mdap_maker_phase_5_reassemble(solutions, problem_statement, **kwargs)
+            return roma_mdap_maker_phase_5_reassemble(solutions, problem_statement, **kwargs)
         if method == ExecutionMethod.ROMA and ROMA_BRIDGE_AVAILABLE:
-            return await roma_phase_5_reassemble(solutions, problem_statement)
+            return roma_phase_5_reassemble(solutions, problem_statement)
         if method == ExecutionMethod.CLAUDIOMIRO and CLAUDIOMIRO_BRIDGE_AVAILABLE and CLAUDIOMIRO_AVAILABLE:
             bridge = self._get_claudiomiro_bridge(**kwargs)
             return await bridge.execute_phase_5_reassemble(
@@ -976,9 +976,9 @@ class CrewAIUnifiedFlow:
         )
 
         if method == ExecutionMethod.ROMA_MDAP_MAKER and ROMA_MDAP_MAKER_BRIDGE_AVAILABLE:
-            return await roma_mdap_maker_phase_6_final_validation(final_solution, problem_statement, **kwargs)
+            return roma_mdap_maker_phase_6_final_validation(final_solution, problem_statement, **kwargs)
         if method == ExecutionMethod.ROMA and ROMA_BRIDGE_AVAILABLE:
-            return await roma_phase_6_final_validation(final_solution, problem_statement)
+            return roma_phase_6_final_validation(final_solution, problem_statement)
         if method == ExecutionMethod.CLAUDIOMIRO and CLAUDIOMIRO_BRIDGE_AVAILABLE and CLAUDIOMIRO_AVAILABLE:
             bridge = self._get_claudiomiro_bridge(**kwargs)
             return await bridge.execute_phase_6_final(

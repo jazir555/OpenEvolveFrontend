@@ -114,7 +114,7 @@ class APIKeyEncryption:
             else:
                 # Generate a new key and store it in environment for future use
                 self.encryption_key = Fernet.generate_key()
-                print(f"Generated encryption key. Set API_KEY_ENCRYPTION_KEY={base64.urlsafe_b64decode(self.encryption_key).decode()} in your environment for future use.")
+                print(f"Generated encryption key. Set API_KEY_ENCRYPTION_KEY={self.encryption_key.decode()} in your environment for future use.")
         else:
             self.encryption_key = encryption_key
         
@@ -144,7 +144,15 @@ class APIKeyDatabase:
         """Initialize database schema for API keys."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            
+
+            # Migrate: if an outdated api_keys table exists, replace it
+            cursor.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='api_keys'")
+            if cursor.fetchone():
+                cols = [r[1] for r in cursor.execute("PRAGMA table_info(api_keys)").fetchall()]
+                if "key_hash" not in cols:
+                    cursor.execute("DROP TABLE api_keys")
+                    cursor.execute("DROP TABLE IF EXISTS api_key_usage_logs")
+
             # API Keys table
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS api_keys (
@@ -435,7 +443,9 @@ class APIKeyDatabase:
 class APIKeyManager:
     """Main API key management class"""
     
-    def __init__(self, db: APIKeyDatabase):
+    def __init__(self, db: Optional[APIKeyDatabase] = None):
+        if db is None:
+            db = get_api_key_database()
         self.db = db
     
     def create_key(

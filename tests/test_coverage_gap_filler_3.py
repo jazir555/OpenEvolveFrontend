@@ -309,9 +309,11 @@ class TestInputValidation:
         assert validator is not None
 
     def test_validation_rule_enum_exists(self):
-        """Test ValidationRule enum exists"""
-        from input_validation import ValidationRule
-        assert ValidationRule is not None
+        """Test validation rules exist (module exposes VALIDATION_RULES dict)"""
+        from input_validation import InputValidator
+        assert InputValidator.VALIDATION_RULES is not None
+        assert isinstance(InputValidator.VALIDATION_RULES, dict)
+        assert len(InputValidator.VALIDATION_RULES) > 0
 
 
 # =============================================================================

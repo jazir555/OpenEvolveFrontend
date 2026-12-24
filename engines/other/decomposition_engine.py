@@ -534,6 +534,9 @@ class DecompositionEngine:
             )
         return subs
 
+    def _heuristic_decompose(self, problem: Any) -> List[SubProblem]:
+        return self._semantic_decompose(problem)
+
     def _flow_decompose(self, problem: Any) -> List[SubProblem]:
         # Linear pipeline: ingest -> transform -> evaluate -> deliver.
         stages = [
@@ -618,6 +621,9 @@ class DecompositionStrategyBase(ABC):
     @abstractmethod
     def decompose(self, problem: Any) -> List[SubProblem]:  # pragma: no cover
         raise NotImplementedError
+
+    def get_strategy_name(self) -> str:
+        return getattr(self, "name", self.__class__.__name__)
 
 
 class ComplexityDecomposition(DecompositionStrategyBase):
@@ -812,6 +818,12 @@ def health_check(engine: Optional["DecompositionEngine"] = None) -> Dict[str, An
     status["latency_ms"] = round((_time.time() - started) * 1000.0, 2)
     return status
 
+
+# Integration availability flags (dependency-light defaults)
+KNOWLEDGE_AVAILABLE = False
+ALERTING_AVAILABLE = False
+CACHE_AVAILABLE = False
+ADAPTIVE_AVAILABLE = False
 
 __all__ = [
     "DecompositionEngine",

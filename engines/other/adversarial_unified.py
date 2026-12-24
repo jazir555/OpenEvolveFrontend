@@ -1075,8 +1075,7 @@ class RobustnessEvaluator:
         """Initialize LeanAide client"""
         try:
             client_config = LeanAideConfig(
-                host=self.config.leanaide_host,
-                port=self.config.leanaide_port,
+                url=f"http://{self.config.leanaide_host}:{self.config.leanaide_port}",
                 timeout=6000.0
             )
             self.leanaide_client = LeanAideClient(client_config)
@@ -1361,9 +1360,11 @@ class AdversarialEngine:
 
     def __init__(
         self,
-        config: AdversarialConfig,
+        config: Optional[AdversarialConfig] = None,
         leanaide_client: Optional['LeanAideClient'] = None
     ):
+        if config is None:
+            config = AdversarialConfig()
         """
         Initialize the adversarial engine
 

@@ -16,6 +16,41 @@ Author: OpenEvolve Distinguished Engineer
 Version: 1.0.0
 """
 
+# Stub broken torchvision/torchaudio before any import (DLL mismatch in this env)
+import sys, types
+def _stub_tv():
+    if 'torchvision' in sys.modules and getattr(sys.modules['torchvision'], '_stubbed', False):
+        return
+    tv = types.ModuleType('torchvision')
+    tv._stubbed = True
+    tv.__spec__ = types.SimpleNamespace(name='torchvision', loader=None, origin=None, submodule_search_locations=[])
+    tv.__path__ = []
+    tv.io = types.ModuleType('torchvision.io')
+    tv.io.ImageReadMode = type('ImageReadMode', (), {})
+    tv.io.decode_image = lambda x: x
+    tv.transforms = types.ModuleType('torchvision.transforms')
+    tv.transforms.InterpolationMode = type('InterpolationMode', (), {})
+    for attr in ['NEAREST','NEAREST_EXACT','BILINEAR','BICUBIC','BOX','HAMMING','LANCZOS']:
+        setattr(tv.transforms.InterpolationMode, attr, attr)
+    tv.transforms.functional = types.ModuleType('torchvision.transforms.functional')
+    tv.transforms.functional.pil_to_tensor = lambda x: x
+    tv.transforms.v2 = types.ModuleType('torchvision.transforms.v2')
+    tv.transforms.v2.functional = types.ModuleType('torchvision.transforms.v2.functional')
+    sys.modules['torchvision'] = tv
+    sys.modules['torchvision.io'] = tv.io
+    sys.modules['torchvision.transforms'] = tv.transforms
+    sys.modules['torchvision.transforms.functional'] = tv.transforms.functional
+    sys.modules['torchvision.transforms.v2'] = tv.transforms.v2
+    sys.modules['torchvision.transforms.v2.functional'] = tv.transforms.v2.functional
+    ta = types.ModuleType('torchaudio')
+    ta.__spec__ = types.SimpleNamespace(name='torchaudio', loader=None, origin=None, submodule_search_locations=[])
+    ta.__path__ = []
+    sys.modules['torchaudio'] = ta
+    import transformers.cache_utils as cu
+    import transformers
+    transformers.HybridCache = cu.DynamicCache
+    transformers.__dict__['HybridCache'] = cu.DynamicCache
+_stub_tv()
 import pytest
 import asyncio
 import sys
@@ -103,10 +138,26 @@ if _engines_other.is_dir() and str(_engines_other) not in sys.path:
     sys.path.insert(0, str(_engines_other))
 for _engines_sub in ("workflow", "solutions", "knowledge",
                      "orchestration", "decomposition", "gauntlets",
-                     "teams", "quality", "validation"):
+                     "teams", "quality", "validation", "security",
+                     "adaptive", "ui", "deploy"):
     _engines_path = project_root / "engines" / _engines_sub
     if _engines_path.is_dir() and str(_engines_path) not in sys.path:
         sys.path.append(str(_engines_path))
+
+# Additional flat dirs imported top-level by root test modules:
+# - scripts/ (bug_scanner, backup_restore, algorithmic_verification)
+# - integrations/other (mcp_gateway, neuralkg_integration, causal_learn_integration,
+#   cav_nlp_integration, claudiomiro_*)
+# - integrations/leanaide (leanaide_systems, leanaide_mcts_mdap, ...)
+# - tests/ itself (brutal_audit, categorize_tests audit helpers)
+for _extra_flat_dir in (
+    project_root / "scripts",
+    project_root / "integrations" / "other",
+    project_root / "integrations" / "leanaide",
+    project_root / "tests",
+):
+    if _extra_flat_dir.is_dir() and str(_extra_flat_dir) not in sys.path:
+        sys.path.append(str(_extra_flat_dir))
 
 # Integration subpackages whose flat modules root suites import top-level
 # (sovereign_quality_assessment, bubblelab_mcp_client, ...).
